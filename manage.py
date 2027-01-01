@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Install and manage the single loopback service on systemd Linux."""
+"""Install and manage the w-ui service on systemd Linux."""
 
 import json
 import os
@@ -14,7 +14,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from server import SITE, fresh_login
+from server import DEFAULT_HOST, DEFAULT_PORT, SITE, address, endpoint, fresh_login
 
 ROOT = Path("/opt/w-ui")
 CURRENT = ROOT / "current"
@@ -52,11 +52,30 @@ def switch(dst):
     link.replace(CURRENT)
 
 
+def read_listener():
+    path = CONF / "listen.env"
+    values = {}
+    if path.exists():
+        for line in path.read_text(encoding="ascii").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key in ("WUI_HOST", "WUI_PORT"):
+                values[key] = value
+    return endpoint(values.get("WUI_HOST", DEFAULT_HOST), values.get("WUI_PORT", DEFAULT_PORT))
+
+
+def save_listener(host, port):
+    host, port = endpoint(host, port)
+    atomic(CONF / "listen.env", f"WUI_HOST={host}\nWUI_PORT={port}\n".encode(), 0o600)
+
+
 def wait_ready():
+    host, port = read_listener()
+    probe_host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    url = f"http://{address(probe_host,port)}/"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for _ in range(24):
         try:
-            with opener.open("http://127.0.0.1:8877/", timeout=2) as response:
+            with opener.open(url, timeout=2) as response:
                 if (
                     b'action="/login"' in response.read()
                     and run(
@@ -71,8 +90,38 @@ def wait_ready():
     raise RuntimeError("面板健康检查失败，请检查 journalctl -u w-ui")
 
 
+def listen(args, interactive=False):
+    current = read_listener()
+    print("当前监听", address(*current))
+    if interactive:
+        print("输入本机网卡 IP，0.0.0.0 表示全部 IPv4 网卡，:: 表示 IPv6 通配地址。")
+        args = [input(f"监听 IP [{current[0]}]：").strip() or current[0],
+                input(f"监听端口 [{current[1]}]：").strip() or current[1]]
+    if not args:
+        return
+    if len(args) != 2:
+        raise SystemExit("用法：sudo w-ui listen 监听IP 端口")
+    requested = endpoint(*args)
+    if requested == current:
+        return
+    if requested[0] in ("0.0.0.0", "::"):
+        print("通配地址会在所有对应网卡上提供 HTTP 服务，请检查防火墙和代理设置。")
+    save_listener(*requested)
+    try:
+        run("restart", "w-ui.service")
+        wait_ready()
+    except BaseException as exc:
+        save_listener(*current)
+        run("reset-failed", "w-ui.service", check=False)
+        run("restart", "w-ui.service")
+        wait_ready()
+        raise SystemExit(f"新地址启动失败，已恢复 {address(*current)}。请检查本机网卡和端口占用。") from exc
+    print("新监听地址", address(*requested))
+    print("请在 Lucky 中把后端指向可达的服务器 IP 与该端口。")
+
+
 def guard(installed):
-    for p in (ROOT, CONF, UNIT, STAMP, LOGIN):
+    for p in (ROOT, CONF, UNIT, STAMP, LOGIN, CONF / "listen.env"):
         if p.is_symlink():
             raise RuntimeError(f"拒绝覆盖符号链接 {p}")
     if installed:
@@ -93,10 +142,6 @@ def guard(installed):
         for p in (ROOT, CONF, UNIT, CLI):
             if os.path.lexists(p):
                 raise RuntimeError(f"路径已被占用，请检查 {p}")
-        with socket.socket() as probe:
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            probe.bind(("127.0.0.1", 8877))
-            probe.listen(1)
 
 
 def show_login(pw):
@@ -112,6 +157,15 @@ def install(source):
             raise RuntimeError(f"缺少文件 {f}")
     updating = STAMP.is_file()
     guard(updating)
+    if updating:
+        host, port = read_listener()
+    else:
+        host, port = endpoint(os.environ.get("WUI_HOST", DEFAULT_HOST),
+                              os.environ.get("WUI_PORT", DEFAULT_PORT))
+        with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind((host, port))
+            probe.listen(1)
     old = CURRENT.resolve() if updating else None
     if not updating:
         ROOT.mkdir(parents=True, mode=0o755)
@@ -128,6 +182,7 @@ def install(source):
         (stage / "origin.json").write_text(json.dumps(source))
         if not updating:
             CONF.mkdir(mode=0o700)
+            save_listener(host, port)
             pw, key = fresh_login()
             atomic(LOGIN, key, 0o600)
             STAMP.write_text(MARKER)
@@ -156,6 +211,7 @@ def install(source):
                 CLI.unlink()
             CURRENT.unlink(missing_ok=True)
             LOGIN.unlink(missing_ok=True)
+            (CONF / "listen.env").unlink(missing_ok=True)
             STAMP.unlink(missing_ok=True)
             if CONF.is_dir():
                 CONF.rmdir()
@@ -165,11 +221,10 @@ def install(source):
         raise
     if old:
         shutil.rmtree(old)
-    print("w-ui 1.0.0 已就绪，仅监听 http://127.0.0.1:8877")
+    print("w-ui 1.1.0 已就绪，当前监听", address(host, port))
     if not updating:
         show_login(pw)
-    print("本地端口转发：ssh -N -L 8877:127.0.0.1:8877 -p SSH端口 用户名@服务器")
-    print("管理命令：sudo w-ui")
+    print("管理命令：sudo w-ui，选择 6 可修改监听地址和端口")
 
 
 def uninstall():
@@ -184,6 +239,7 @@ def uninstall():
     shutil.rmtree(current)
     STAMP.unlink()
     LOGIN.unlink()
+    (CONF / "listen.env").unlink(missing_ok=True)
     for p in (ROOT, CONF):
         try:
             p.rmdir()
@@ -202,19 +258,25 @@ def main(args):
         return
     guard(True)
     if not args:
-        print("w-ui 1.0.0\n1 状态   2 重启   3 升级   4 重置密码   5 卸载   0 退出")
+        print("w-ui 1.1.0  当前监听", address(*read_listener()))
+        print("1 状态   2 重启   3 升级   4 重置密码   5 卸载   6 修改监听地址和端口   0 退出")
         cmd = {
             "1": "status",
             "2": "restart",
             "3": "upgrade",
             "4": "reset",
             "5": "uninstall",
+            "6": "listen",
         }.get(input("请选择："))
         if not cmd:
             return
     else:
         cmd = args[0]
-    if cmd in ("status", "start", "stop", "restart"):
+    if cmd == "listen":
+        listen(args[1:], interactive=not args)
+    elif cmd in ("status", "start", "stop", "restart"):
+        if cmd == "status":
+            print("当前监听", address(*read_listener()), flush=True)
         sys.exit(run("--no-pager", cmd, "w-ui.service", check=False).returncode)
     elif cmd == "upgrade":
         source = args[1:] or json.loads((CURRENT / "origin.json").read_text())
@@ -239,10 +301,13 @@ def main(args):
         uninstall()
     else:
         sys.exit(
-            "w-ui status | start | stop | restart | upgrade [OWNER/REPO ref] | reset | uninstall"
+            "w-ui status | start | stop | restart | listen [IP PORT] | upgrade [OWNER/REPO ref] | reset | uninstall"
         )
 
 
 if __name__ == "__main__":
     os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
-    main(sys.argv[1:])
+    try:
+        main(sys.argv[1:])
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc

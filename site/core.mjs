@@ -136,7 +136,7 @@ export function buildRequest({
     profile: device.id,
     packages: [...new Set(packages)].sort(),
     diff_packages: false,
-    client: "w-ui/1.0.0",
+    client: "w-ui/1.1.0",
   };
   if (req.packages.some((p) => !validPkg(p))) throw Error("请检查软件包名称");
   if (size) {

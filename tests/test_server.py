@@ -1,4 +1,5 @@
 import io
+import re
 import sys
 import tarfile
 import threading
@@ -37,39 +38,133 @@ class Login(unittest.TestCase):
         conn.close()
         return r.status, r.headers, data
 
+    def form(self, headers, password=None):
+        status, h, page = self.request("/", **headers)
+        self.assertEqual(status, 200)
+        token = re.search(rb'name="csrf" value="([a-zA-Z0-9_-]+)"', page)[1].decode()
+        body = urlencode(
+            {
+                "username": "admin",
+                "password": self.pw if password is None else password,
+                "csrf": token,
+            }
+        )
+        return body, h["Set-Cookie"].split(";")[0]
+
     def test_login_logout(self):
-        self.srv.next_try = 0
-        body = urlencode({"username": "admin", "password": self.pw})
-        self.assertEqual(
-            self.request("/login", body, Origin="https://unrelated.example")[0], 403
-        )
-        status, headers, _ = self.request("/login", body)
-        self.assertEqual(status, 303)
-        self.assertIn("HttpOnly", headers["Set-Cookie"])
-        cookie = headers["Set-Cookie"].split(";")[0]
-        self.assertIn(b"w-ui-session", self.request("/", Cookie=cookie)[2])
-        self.assertEqual(self.request("/app.mjs", Cookie=cookie)[0], 200)
-        self.assertEqual(
-            self.request("/logout", "", Cookie=cookie, **{"X-W-UI": "1"})[0], 204
-        )
-        self.assertEqual(self.request("/app.mjs", Cookie=cookie)[0], 401)
+        for host, origin, forwarded in [
+            ("127.0.0.1:8877", "http://127.0.0.1:8877", {}),
+            (
+                "fw.example.org:8888",
+                "https://fw.example.org:8888",
+                {"X-Forwarded-Proto": "https"},
+            ),
+            ("127.0.0.1:8877", "https://proxy.example.net:12345", {}),
+            (
+                "10.0.0.5:9876",
+                "https://panel.example.org",
+                {"X-Forwarded-Host": "panel.example.org", "X-Forwarded-Proto": "https"},
+            ),
+            ("[::1]:18080", "http://[::1]:18080", {}),
+            ("192.168.0.99:32100", "http://192.168.0.99:32100", {}),
+        ]:
+            with self.subTest(host=host, origin=origin):
+                self.srv.next_try = 0
+                headers = {"Host": host, **forwarded}
+                body, pre = self.form(headers)
+                headers["Origin"] = origin
+                status, h, _ = self.request("/login", body, Cookie=pre, **headers)
+                self.assertEqual(status, 303)
+                self.assertEqual(h["Location"], "/")
+                self.assertIn("HttpOnly", h["Set-Cookie"])
+                self.assertIn("SameSite=Strict", h["Set-Cookie"])
+                self.assertEqual(
+                    "Secure" in h["Set-Cookie"], origin.startswith("https://")
+                )
+                cookie = h["Set-Cookie"].split(";")[0]
+                self.assertIn(
+                    b"w-ui-session", self.request("/", Cookie=cookie, **headers)[2]
+                )
+                self.assertEqual(
+                    self.request("/app.mjs", Cookie=cookie, **headers)[0], 200
+                )
+                self.assertEqual(
+                    self.request(
+                        "/logout", "", Cookie=cookie, **headers, **{"X-W-UI": "1"}
+                    )[0],
+                    204,
+                )
+                self.assertEqual(
+                    self.request("/app.mjs", Cookie=cookie, **headers)[0], 401
+                )
+                self.assertEqual(
+                    self.request("/login", body, Cookie=pre, **headers)[0], 403
+                )
 
     def test_anonymous(self):
         self.assertIn(b'action="/login"', self.request("/")[2])
         self.assertEqual(self.request("/app.mjs")[0], 401)
         self.assertEqual(self.request("/../server.py")[0], 404)
         self.assertEqual(self.request("/login.html")[0], 404)
-        self.assertEqual(self.request("/", Host="external.example")[0], 403)
+        self.assertEqual(self.request("/", Host="external.example")[0], 200)
         self.assertEqual(self.request("/logo.svg")[0], 200)
 
     def test_login_failure(self):
         self.srv.next_try = 0
+        body, pre = self.form({}, "wrong")
+        status, h, html = self.request("/login", body, Cookie=pre)
+        self.assertEqual(status, 401)
+        new_cookie = h["Set-Cookie"].split(";")[0]
+        self.assertNotEqual(new_cookie, pre)
+        new_token = re.search(rb'name="csrf" value="([a-zA-Z0-9_-]+)"', html)[
+            1
+        ].decode()
+        self.srv.next_try = float("inf")
+        self.addCleanup(setattr, self.srv, "next_try", 0)
+        retry = urlencode({"username": "admin", "password": "wrong", "csrf": new_token})
+        self.assertEqual(self.request("/login", retry, Cookie=new_cookie)[0], 429)
+
+    def test_form_binding_and_expiration(self):
+        self.srv.next_try = 0
+        body, pre = self.form({})
+        _, other = self.form({})
+        self.assertEqual(self.request("/login", body)[0], 403)
+        self.assertEqual(self.request("/login", body, Cookie=other)[0], 403)
         self.assertEqual(
-            self.request("/login", "username=admin&password=wrong")[0], 401
+            self.request(
+                "/login", body, Cookie=pre, **{"Sec-Fetch-Site": "cross-site"}
+            )[0],
+            403,
         )
         self.assertEqual(
-            self.request("/login", "username=admin&password=wrong")[0], 429
+            self.request("/login", body, Cookie=pre, **{"Sec-Fetch-Site": "same-site"})[
+                0
+            ],
+            403,
         )
+        with mock.patch("server.time.monotonic", return_value=10**12):
+            self.assertEqual(self.request("/login", body, Cookie=pre)[0], 403)
+
+    def test_proxy_forwards_no_origin(self):
+        self.srv.next_try = 0
+        headers = {"Host": "localhost:8877", "X-Forwarded-Proto": "https"}
+        body, pre = self.form(headers)
+        conn = HTTPConnection(*self.srv.server_address, timeout=5)
+        conn.request(
+            "POST",
+            "/login",
+            body,
+            {
+                **headers,
+                "Cookie": pre,
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        response = conn.getresponse()
+        self.assertEqual(response.status, 303)
+        self.assertIn("Secure", response.getheader("Set-Cookie"))
+        response.read()
+        conn.close()
 
 
 class Archive(unittest.TestCase):
