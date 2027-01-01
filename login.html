@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>登录 · w-ui</title>
+    <link rel="icon" href="/logo.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body class="login">
+    <article>
+      <div class="brand">
+        <img src="/logo.svg" width="36" height="36" alt="" /><b>w-ui</b>
+      </div>
+      <h1>登录固件工作台</h1>
+      <form method="post" action="/login">
+        <label for="name">用户名</label
+        ><input
+          name="username"
+          id="name"
+          autocomplete="username"
+          required
+          value="admin"
+        />
+        <label for="secret">密码</label
+        ><input
+          type="password"
+          name="password"
+          id="secret"
+          autocomplete="current-password"
+          required
+          autofocus
+        />
+        <p role="alert"><!--message--></p>
+        <button type="submit" class="primary block">登录</button>
+      </form>
+    </article>
+  </body>
+</html>

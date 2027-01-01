@@ -1,0 +1,52 @@
+name: 检查与部署命令
+on:
+  push:
+  workflow_dispatch:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 目录、构建协议与访问控制测试
+        run: |
+          bash -n install.sh
+          node --test tests/core.test.mjs
+          python3 -m unittest discover -s tests -v
+      - name: 在临时 Linux 运行器验证安装、升级、重置和卸载
+        run: |
+          set -euo pipefail
+          sudo bash install.sh >/dev/null
+          sudo systemctl is-active w-ui.service
+          curl -fsS http://127.0.0.1:8877/ | grep 'action="/login"'
+          sudo /usr/local/bin/w-ui status
+          sudo bash install.sh >/dev/null
+          sudo /usr/local/bin/w-ui reset >/dev/null
+          printf 'DELETE\n' | sudo /usr/local/bin/w-ui uninstall
+          test ! -e /opt/w-ui
+          test ! -e /etc/w-ui
+          test ! -e /etc/systemd/system/w-ui.service
+          test ! -L /usr/local/bin/w-ui
+      - name: 生成本仓库专用安装命令
+        if: github.event_name != 'pull_request'
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          {
+            echo '### w-ui 安装命令'
+            echo '```bash'
+            if [[ "$PRIVATE" == "true" ]]; then
+              echo '# 在服务器已授权的仓库副本内执行'
+              echo 'sudo bash install.sh'
+            else
+              echo "# 已通过检查的提交 $GITHUB_SHA"
+              echo "curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/install.sh | sudo bash -s -- $GITHUB_REPOSITORY $GITHUB_SHA"
+            fi
+            echo '```'
+            echo '固定提交安装后，执行 sudo w-ui upgrade 用户名/仓库名 main 可转为跟随主分支。'
+          } >> "$GITHUB_STEP_SUMMARY"

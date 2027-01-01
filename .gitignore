@@ -1,0 +1,17 @@
+.local/
+.ruff_cache/
+.env
+.env.*
+.venv/
+__pycache__/
+*.pyc
+node_modules/
+dist/
+*.log
+*.tar.gz
+*.zip
+*.secret
+*.img
+*.img.gz
+w-ui-local*.sh
+.DS_Store

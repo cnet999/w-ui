@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>w-ui · 固件工作台</title>
+    <link rel="stylesheet" href="./style.css" />
+    <link rel="icon" type="image/svg+xml" href="./logo.svg" />
+    <script type="module" src="./app.mjs"></script>
+  </head>
+  <body>
+    <aside class="rail">
+      <div class="brand">
+        <img src="./logo.svg" width="36" height="36" alt="" /><b>w-ui</b
+        ><small>v1.0.0</small>
+      </div>
+      <div class="rail-label">工作台</div>
+      <nav>
+        <button data-page="custom" class="active">
+          <i data-icon="sliders"></i>定制固件
+        </button>
+        <button data-page="history">
+          <i data-icon="history"></i>构建记录<span id="jobCount"></span>
+        </button>
+        <button data-page="private"><i data-icon="lock"></i>本地配置</button>
+      </nav>
+      <div class="rail-label docs">官方资源</div>
+      <a
+        class="rail-link"
+        href="https://firmware-selector.openwrt.org/"
+        target="_blank"
+        rel="noopener"
+        ><i data-icon="globe"></i>OpenWrt<i data-icon="external"></i
+      ></a>
+      <a
+        class="rail-link"
+        href="https://firmware-selector.immortalwrt.org/"
+        target="_blank"
+        rel="noopener"
+        ><i data-icon="globe"></i>ImmortalWrt<i data-icon="external"></i
+      ></a>
+      <div class="rail-end">
+        <i data-icon="shield"></i>
+        <div><b>个人工作台</b><small>记录仅保存在此浏览器</small></div>
+      </div>
+    </aside>
+    <div class="workspace">
+      <header>
+        <div class="crumb">
+          <i data-icon="panel"></i><span>固件工作台</span
+          ><i data-icon="right"></i><b id="crumb">定制固件</b>
+        </div>
+        <div class="actions">
+          <button id="sync" class="plain" title="重新加载官方目录">
+            <i data-icon="sync"></i><span>刷新目录</span></button
+          ><button
+            id="theme"
+            class="square"
+            title="切换明暗主题"
+            aria-label="切换明暗主题"
+          >
+            <i data-icon="moon"></i></button
+          ><button id="account" hidden class="plain" title="退出登录">
+            <i data-icon="logout"></i>退出
+          </button>
+        </div>
+      </header>
+      <main>
+        <section id="custom">
+          <div class="title">
+            <div>
+              <h1>定制固件</h1>
+              <p>选择设备和软件包，由官方服务按需生成镜像。</p>
+            </div>
+            <div class="badge" id="status" role="status">正在连接官方目录</div>
+          </div>
+          <div id="error" class="alert" role="alert" hidden></div>
+          <div class="grid">
+            <div class="stack">
+              <article>
+                <h2><i data-icon="cpu"></i>系统与设备</h2>
+                <div class="split">
+                  <div>
+                    <label>固件系统</label>
+                    <div id="os" class="seg">
+                      <button data-os="openwrt" aria-pressed="true">
+                        OpenWrt</button
+                      ><button data-os="immortalwrt" aria-pressed="false">
+                        ImmortalWrt
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label for="version">固件版本</label
+                    ><select id="version" disabled>
+                      <option>正在载入…</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="line">
+                  <label for="choose">设备型号</label
+                  ><span class="dim" id="count"></span>
+                </div>
+                <button id="choose" class="picker" disabled>
+                  <i data-icon="search"></i
+                  ><span id="model">搜索品牌、型号或目标平台</span
+                  ><i data-icon="down"></i>
+                </button>
+                <div class="metadata" id="meta"></div>
+              </article>
+              <article>
+                <div class="line">
+                  <h2><i data-icon="box"></i>软件包</h2>
+                  <button class="link" id="base" disabled>查看默认包</button>
+                </div>
+                <div class="search">
+                  <i data-icon="search"></i
+                  ><input
+                    type="search"
+                    id="packageQuery"
+                    placeholder="搜索插件名称或软件包，例如 DDNS"
+                    aria-label="搜索软件包"
+                  />
+                </div>
+                <div id="categories" class="tabs" aria-label="软件包分类"></div>
+                <div id="packageList" class="packages"></div>
+                <div class="line foot">
+                  <span id="packageHint" class="dim" role="status"></span
+                  ><button class="link" id="more" hidden>加载更多</button>
+                </div>
+                <details>
+                  <summary>手动添加软件包</summary>
+                  <p>可手动填写未收录的官方包名，能否安装以构建结果为准。</p>
+                  <form id="manual" class="inline">
+                    <input
+                      id="packageName"
+                      aria-label="添加包名"
+                      placeholder="空格分隔多个包名"
+                      required
+                    /><button class="outline">添加</button>
+                  </form>
+                </details>
+              </article>
+              <article>
+                <h2><i data-icon="sliders"></i>镜像与网络</h2>
+                <div class="split">
+                  <div>
+                    <label for="fs">文件系统</label
+                    ><select id="fs">
+                      <option value="">设备默认</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label for="size">根分区大小（MB）</label
+                    ><input
+                      id="size"
+                      type="number"
+                      min="1"
+                      step="1"
+                      placeholder="设备默认"
+                    />
+                  </div>
+                  <div>
+                    <label for="host">主机名</label
+                    ><input
+                      id="host"
+                      autocomplete="off"
+                      maxlength="63"
+                      placeholder="保持默认"
+                    />
+                  </div>
+                  <div>
+                    <label for="ip">LAN 管理地址</label
+                    ><input
+                      id="ip"
+                      autocomplete="off"
+                      placeholder="例如 192.168.10.1"
+                    />
+                  </div>
+                </div>
+                <p id="optionsNote">
+                  网络设置将随请求提交给官方构建服务。密码请在本地配置页单独处理。
+                </p>
+              </article>
+            </div>
+            <aside class="stack preview">
+              <article>
+                <div class="line">
+                  <h2>构建概览</h2>
+                  <span id="osTag" class="tag">OpenWrt</span>
+                </div>
+                <div class="illustration">
+                  <img src="./device.svg" alt="网络设备示意图" />
+                </div>
+                <h3 id="selected">等待选择设备</h3>
+                <dl>
+                  <dt>固件版本</dt>
+                  <dd id="vOut">—</dd>
+                  <dt>目标平台</dt>
+                  <dd id="target">—</dd>
+                  <dt>文件系统</dt>
+                  <dd id="fOut">设备默认</dd>
+                  <dt>根分区</dt>
+                  <dd id="sOut">设备默认</dd>
+                </dl>
+                <div class="line extras">
+                  <b id="extraCount">选装软件包 · 0</b
+                  ><button id="clear" class="link" hidden>清空</button>
+                </div>
+                <div id="chosen"></div>
+                <button class="primary block" id="build" disabled>
+                  <i data-icon="hammer"></i>开始构建
+                </button>
+                <button class="outline block" id="download" disabled>
+                  <i data-icon="download"></i>下载官方原版
+                </button>
+                <div class="queue" id="queue"></div>
+              </article>
+            </aside>
+          </div>
+        </section>
+        <section id="history" hidden>
+          <div class="title">
+            <div>
+              <h1>构建记录</h1>
+              <p>
+                保存最近 30 条本机任务。官方临时链接可能过期，完成后请及时下载。
+              </p>
+            </div>
+            <div class="actions">
+              <button id="recover" class="outline">
+                <i data-icon="search"></i>找回任务
+              </button>
+              <button id="new" class="primary">
+                <i data-icon="plus"></i>定制固件
+              </button>
+            </div>
+          </div>
+          <div class="stack" id="jobs"></div>
+        </section>
+        <section id="private" hidden>
+          <div class="title">
+            <div>
+              <h1>本地配置</h1>
+              <p>
+                在浏览器内生成用于已启动路由器的配置脚本。内容不会提交给官方构建服务。
+              </p>
+            </div>
+          </div>
+          <div class="grid">
+            <article>
+              <h2><i data-icon="lock"></i>路由器凭据</h2>
+              <form id="privateForm" autocomplete="off">
+                <label for="password">路由器管理密码（可选）</label
+                ><input
+                  id="password"
+                  type="password"
+                  autocomplete="new-password"
+                  placeholder="至少 8 位，留空则不修改"
+                />
+                <label for="user">PPPoE 账号（可选）</label
+                ><input
+                  id="user"
+                  autocomplete="off"
+                  placeholder="需要拨号时填写"
+                />
+                <label for="ppp">PPPoE 密码</label
+                ><input
+                  id="ppp"
+                  type="password"
+                  autocomplete="new-password"
+                  placeholder="与拨号账号一起填写"
+                />
+                <p class="alert">
+                  下载文件包含明文凭据。请仅在可信设备上使用，执行后删除文件。
+                </p>
+                <button type="submit" class="primary">
+                  <i data-icon="download"></i>生成并下载脚本
+                </button>
+              </form>
+            </article>
+            <article>
+              <h2>在路由器上应用</h2>
+              <ol>
+                <li>刷入镜像并确认可以登录路由器。</li>
+                <li>检查脚本内容，通过 SSH 安全传输到路由器的 /tmp 目录。</li>
+                <li>
+                  在路由器运行
+                  <code>sh /tmp/w-ui-local.sh</code
+                  >，执行后删除脚本。拨号设置需已有 wan 接口和 PPPoE
+                  支持，重启后生效。
+                </li>
+              </ol>
+            </article>
+          </div>
+        </section>
+      </main>
+    </div>
+    <dialog id="dialog" aria-labelledby="dialogTitle">
+      <div class="line dialog-head">
+        <h2 id="dialogTitle"></h2>
+        <button id="close" class="square" aria-label="关闭">
+          <i data-icon="close"></i>
+        </button>
+      </div>
+      <div id="dialogBody"></div>
+    </dialog>
+    <div id="toast" hidden role="status"></div>
+  </body>
+</html>
