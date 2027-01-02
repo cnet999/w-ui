@@ -13,7 +13,7 @@
     <aside class="rail">
       <div class="brand">
         <img src="./logo.svg" width="36" height="36" alt="" /><b>w-ui</b
-        ><small>v1.1.0</small>
+        ><small>v1.2.0</small>
       </div>
       <div class="rail-label">工作台</div>
       <nav>
@@ -24,6 +24,12 @@
           <i data-icon="history"></i>构建记录<span id="jobCount"></span>
         </button>
         <button data-page="private"><i data-icon="lock"></i>本地配置</button>
+        <button data-page="cache" hidden>
+          <i data-icon="drive"></i>构建缓存
+        </button>
+        <button data-page="settings" hidden>
+          <i data-icon="user"></i>用户管理
+        </button>
       </nav>
       <div class="rail-label docs">官方资源</div>
       <a
@@ -42,7 +48,10 @@
       ></a>
       <div class="rail-end">
         <i data-icon="shield"></i>
-        <div><b>个人工作台</b><small>记录仅保存在此浏览器</small></div>
+        <div>
+          <b>个人工作台</b
+          ><small><span id="identity">个人固件定制</span></small>
+        </div>
       </div>
     </aside>
     <div class="workspace">
@@ -71,7 +80,7 @@
           <div class="title">
             <div>
               <h1>定制固件</h1>
-              <p>选择设备和软件包，由官方服务按需生成镜像。</p>
+              <p>选择设备和软件包，按需生成固件镜像。</p>
             </div>
             <div class="badge" id="status" role="status">正在连接官方目录</div>
           </div>
@@ -108,6 +117,26 @@
                   ><i data-icon="down"></i>
                 </button>
                 <div class="metadata" id="meta"></div>
+                <div id="builderChoice" hidden>
+                  <div class="line">
+                    <b>构建方式</b>
+                    <button class="link" id="prepare" hidden>
+                      <i data-icon="download"></i>提前下载工具
+                    </button>
+                  </div>
+                  <div class="seg" role="group" aria-label="构建方式">
+                    <button data-mode="official" aria-pressed="true">
+                      <i data-icon="globe"></i>官方构建
+                    </button>
+                    <button data-mode="local" aria-pressed="false">
+                      <i data-icon="cpu"></i>本地构建
+                    </button>
+                  </div>
+                  <p id="modeInfo" role="status"></p>
+                  <button class="link" id="fallback" hidden>
+                    切换到官方构建 <i data-icon="right"></i>
+                  </button>
+                </div>
               </article>
               <article>
                 <div class="line">
@@ -225,7 +254,8 @@
             <div>
               <h1>构建记录</h1>
               <p>
-                保存最近 30 条本机任务。官方临时链接可能过期，完成后请及时下载。
+                本地固件保留到手动删除。此浏览器保留最近 30
+                条官方记录，官方链接可能过期。
               </p>
             </div>
             <div class="actions">
@@ -237,7 +267,124 @@
               </button>
             </div>
           </div>
+          <div id="jobIssue" class="alert" hidden></div>
+          <div id="localJobs" class="stack"></div>
           <div class="stack" id="jobs"></div>
+        </section>
+        <section id="cache" hidden>
+          <div class="title">
+            <div>
+              <h1>构建缓存</h1>
+              <p>
+                同一系统、版本和平台的设备可以复用构建工具与已下载的软件包。
+              </p>
+            </div>
+            <button class="outline" id="refreshCache">
+              <i data-icon="sync"></i>刷新
+            </button>
+          </div>
+          <div class="stack">
+            <article>
+              <div class="line">
+                <h2><i data-icon="drive"></i>服务器存储</h2>
+                <span class="tag" id="diskTotal">读取中</span>
+              </div>
+              <div class="usage">
+                <div><span>磁盘可用</span><strong id="diskFree">—</strong></div>
+                <div>
+                  <span>工具与软件包</span><strong id="diskCache">—</strong>
+                </div>
+                <div>
+                  <span>本地固件</span><strong id="diskImages">—</strong>
+                </div>
+              </div>
+              <p>
+                清理缓存不会删除已生成的固件。固件可在「构建记录」中单独管理。
+              </p>
+            </article>
+            <article>
+              <div class="line">
+                <h2><i data-icon="box"></i>平台缓存</h2>
+                <button id="choosePreload" class="link">
+                  选择设备 <i data-icon="right"></i>
+                </button>
+              </div>
+              <p>
+                在「定制固件」中选好设备，切换到本地构建，即可提前下载工具。
+              </p>
+              <div id="cacheIssue" class="alert" hidden></div>
+              <div id="cacheList"></div>
+            </article>
+          </div>
+        </section>
+        <section id="settings" hidden>
+          <div class="title">
+            <div>
+              <h1>用户管理</h1>
+              <p>管理当前 w-ui 面板的登录信息。</p>
+            </div>
+          </div>
+          <div class="grid">
+            <article>
+              <h2><i data-icon="user"></i>登录账号</h2>
+              <form id="accountForm">
+                <label for="loginName">用户名</label>
+                <input
+                  id="loginName"
+                  required
+                  maxlength="48"
+                  autocomplete="username"
+                />
+                <label for="oldPassword">当前密码</label>
+                <input
+                  id="oldPassword"
+                  type="password"
+                  required
+                  autocomplete="current-password"
+                  placeholder="验证当前账号"
+                />
+                <div class="split">
+                  <div>
+                    <label for="newPassword">新密码（可选）</label>
+                    <input
+                      id="newPassword"
+                      type="password"
+                      autocomplete="new-password"
+                      minlength="8"
+                      placeholder="至少 8 位，留空则保持不变"
+                    />
+                  </div>
+                  <div>
+                    <label for="confirmPassword">确认新密码</label>
+                    <input
+                      id="confirmPassword"
+                      type="password"
+                      autocomplete="new-password"
+                      placeholder="再次输入新密码"
+                    />
+                  </div>
+                </div>
+                <div id="accountIssue" role="alert" hidden class="alert"></div>
+                <button id="saveAccount" class="primary" type="submit">
+                  <i data-icon="check"></i>保存修改
+                </button>
+              </form>
+            </article>
+            <article class="advice">
+              <h2><i data-icon="shield"></i>登录与恢复</h2>
+              <p>保存后当前浏览器保持登录，其他设备和浏览器需要重新登录。</p>
+              <p>
+                忘记密码时，在服务器执行 <code>sudo w-ui reset</code> 可恢复为
+                admin 和随机密码。
+              </p>
+              <p>
+                这里的设置仅用于面板登录。路由器密码请在「本地配置」中设置。
+              </p>
+              <p id="previewNote" class="alert" hidden>
+                预览模式的账号修改仅在本次运行期间有效。
+              </p>
+            </article>
+          </div>
         </section>
         <section id="private" hidden>
           <div class="title">

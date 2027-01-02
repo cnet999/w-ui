@@ -1,0 +1,372 @@
+"""Offline checks for download verification, queue persistence, deletion, and account rotation."""
+
+import hashlib
+import io
+import json
+import re
+import socket
+import socketserver
+import sys
+import tarfile
+import tempfile
+import threading
+import unittest
+from http.client import HTTPConnection
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import urlencode
+
+import linux_smoke
+
+import imagebuilder as ib
+import worker
+from server import Panel, fresh_login
+
+REQ = {
+    "os": "immortalwrt",
+    "version": "25.12.3",
+    "target": "x86/64",
+    "profile": "generic",
+    "packages": ["luci", "luci-app-ddns"],
+    "host": "router",
+    "ip": "192.168.1.1",
+    "filesystem": "ext4",
+    "size": 256,
+}
+ARCHIVE = "immortalwrt-imagebuilder-25.12.3-x86-64.Linux-x86_64.tar.xz"
+IMAGE = "immortalwrt-test.img.gz"
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def fixture():
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:xz") as tar:
+        make = (
+            "image:\n"
+            '\ttest "$(PROFILE)" = generic && test "$(ROOTFS_FILESYSTEM)" = ext4 && test "$(ROOTFS_PARTSIZE)" = 256\n'
+            '\ttest "$(PACKAGES)" = "luci luci-app-ddns"\n'
+            '\tgrep -q "192.168.1.1" "$(FILES)/etc/uci-defaults/99-w-ui"\n'
+            "\techo cached > dl/package.apk\n"
+            '\tprintf output > "$(BIN_DIR)/' + IMAGE + '"\n'
+        ).encode()
+        entry = tarfile.TarInfo("ib/Makefile")
+        entry.size = len(make)
+        tar.addfile(entry, io.BytesIO(make))
+    return buf.getvalue()
+
+
+class Local(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.builder = worker.Builder(self.root)
+        self.archive = fixture()
+        self.urls = []
+        self.bad = False
+        for name, value in [("environment", lambda: ""), ("fetch", self.fetch)]:
+            p = patch.object(ib, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fetch(self, url, limit, output=None):
+        self.urls.append(url)
+        filename = url.rsplit("/", 1)[1]
+        profiles = json.dumps(
+            {
+                "target": "x86/64",
+                "version_number": "25.12.3",
+                "profiles": {"generic": {"images": [{"name": IMAGE}]}},
+            }
+        ).encode()
+        if filename == "sha256sums":
+            return (
+                digest(self.archive)
+                + " *"
+                + ARCHIVE
+                + "\n"
+                + digest(profiles)
+                + " *profiles.json\n"
+            ).encode()
+        if filename == "profiles.json":
+            return profiles
+        self.assertEqual(filename, ARCHIVE)
+        self.assertTrue(
+            url.startswith(
+                "https://downloads.immortalwrt.org/releases/25.12.3/targets/x86/64/"
+            )
+        )
+        output.write_bytes(b"bad" if self.bad else self.archive)
+        return ib.sha256(output)
+
+    def test_validated_parameters(self):
+        for change in (
+            {"os": "other"},
+            {"profile": ".."},
+            {"version": "a/b"},
+            {"packages": ["-busybox"]},
+            {"size": False},
+            {"ip": "8.8.8.8"},
+            {"filesystem": "unknown"},
+            {"extra": "field"},
+            {"host": "two words"},
+            {"target": "../64"},
+        ):
+            with self.assertRaises(ValueError):
+                ib.validate({**REQ, **change})
+        req = ib.validate(REQ)
+        (self.root / "Makefile").write_text("ROOTFS_FILESYSTEM")
+        cmd = ib.command(req, self.root, self.root / "out")
+        self.assertIn("PACKAGES=luci luci-app-ddns", cmd)
+        self.assertIn("ROOTFS_PARTSIZE=256", cmd)
+        self.assertIn("ROOTFS_FILESYSTEM=ext4", cmd)
+        self.assertIn(
+            "hostname='router'",
+            (self.root / "wui-files/etc/uci-defaults/99-w-ui").read_text(),
+        )
+
+    def test_queue_and_cache(self):
+        b = self.builder
+        ident = b.submit("preload", REQ)
+        self.assertEqual(ident, b.submit("preload", REQ))
+        item = b.todo.get_nowait()
+        with self.assertRaises(ValueError):
+            b.remove(item["id"])
+        with self.assertRaises(ValueError):
+            b.clear(item["key"])
+        restarted = worker.Builder(self.root)
+        item = restarted.todo.get_nowait()
+        restarted.process(item)
+        self.assertEqual(item["state"], "done", item.get("error"))
+        self.assertEqual(len(self.urls), 3)
+        self.assertTrue(restarted.status()["caches"][0]["ready"])
+        ib.prepare(REQ, b.cache / item["key"], lambda _: None)
+        self.assertEqual(len(self.urls), 3)
+        (b.cache / item["key"] / ARCHIVE).write_bytes(b"bad")
+        self.bad = True
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            ib.prepare(REQ, b.cache / item["key"], lambda _: None)
+        self.assertFalse((b.cache / item["key"] / "download.part").exists())
+        restarted.clear(item["key"])
+        self.assertFalse(restarted.status()["caches"])
+
+    def test_missing_device_and_disk_full(self):
+        item = self.builder.submit("build", {**REQ, "profile": "unknown"})
+        self.builder.process(self.builder.todo.get_nowait())
+        self.assertEqual(self.builder.lookup(item["id"])["state"], "failed")
+        self.assertEqual(len(self.urls), 2)
+        with patch("imagebuilder.shutil.disk_usage") as disk:
+            disk.return_value.free = 0
+            with self.assertRaisesRegex(ValueError, "空间不足"):
+                self.builder.submit("build", REQ)
+        with self.assertRaises(ValueError):
+            self.builder.clear("../jobs")
+
+    def test_publish_and_recovery(self):
+        b = self.builder
+        ident = b.submit("build", REQ)["id"]
+        item = b.todo.get_nowait()
+        b.update(item, state="running")
+        out = b.files / ident
+        out.mkdir()
+        (out / IMAGE).write_bytes(b"output")
+        info = {
+            "target": "x86/64",
+            "profiles": {
+                "generic": {"images": [{"name": IMAGE, "sha256": digest(b"output")}]}
+            },
+        }
+        ib.save(out / "profiles.json", info)
+        images = ib.collect(REQ, out, [])
+        ib.save(out / "images.json", images)
+        info["target"] = "rockchip/armv8"
+        ib.save(out / "profiles.json", info)
+        with self.assertRaisesRegex(ValueError, "不匹配"):
+            ib.collect(REQ, out, [])
+        b = worker.Builder(self.root)
+        self.assertEqual(b.lookup(ident)["state"], "done")
+        (b.cache / item["key"]).mkdir()
+        b.clear(item["key"])
+        image, stream = b.download(ident, 0)
+        with stream:
+            self.assertEqual(digest(stream.read()), image["sha256"])
+        with self.assertRaises(ValueError):
+            b.download(ident, -1)
+        b.remove(ident)
+        self.assertFalse(out.exists())
+        self.assertEqual(worker.Builder(self.root).jobs, {})
+
+    def test_interruption(self):
+        self.builder.submit("build", REQ)
+        item = self.builder.todo.get_nowait()
+        self.builder.update(item, state="running")
+        b = worker.Builder(self.root)
+        self.assertEqual(b.lookup(item["id"])["state"], "failed")
+        self.assertTrue(b.todo.empty())
+
+    @unittest.skipUnless(sys.platform == "linux", "GNU tar, symlinks and make")
+    def test_real_make_with_fixture(self):
+        b = self.builder
+        b.submit("build", REQ)
+        item = b.todo.get_nowait()
+        b.process(item)
+        self.assertEqual(item["state"], "done", item.get("error"))
+        self.assertTrue((b.cache / item["key"] / "dl/package.apk").is_file())
+        self.assertEqual((b.files / item["id"] / IMAGE).read_bytes(), b"output")
+        self.assertFalse(list(b.work.iterdir()))
+
+
+class Accounts(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "account.json"
+        self.pw, self.seed = fresh_login()
+        self.srv = Panel(0, self.seed, account_path=self.path)
+        thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+
+    def request(
+        self,
+        path,
+        cookie="",
+        body=None,
+        csrf="",
+        media="application/json",
+        site="same-origin",
+    ):
+        c = HTTPConnection(*self.srv.server_address, timeout=5)
+        headers = {
+            "Host": "10.0.1.20:7088",
+            "Origin": "https://panel.example:8888",
+            "Cookie": cookie,
+            "Content-Type": media,
+            "Sec-Fetch-Site": site,
+            "X-WUI-CSRF": csrf,
+        }
+        c.request("GET" if body is None else "POST", path, body, headers)
+        r = c.getresponse()
+        result = (r.status, r.getheader("Set-Cookie", "").split(";")[0], r.read())
+        c.close()
+        return result
+
+    def login(self, name, pw):
+        self.srv.next_try = 0
+        _, pre, page = self.request("/")
+        form = re.search(rb'name="csrf" value="([^"]+)"', page)[1].decode()
+        return self.request(
+            "/login",
+            pre,
+            urlencode({"username": name, "password": pw, "csrf": form}),
+            media="application/x-www-form-urlencoded",
+        )
+
+    def test_account_update_and_rotation(self):
+        self.assertEqual(self.request("/api/session")[0], 401)
+        self.assertEqual(self.request("/api/download/" + "1" * 32 + "/0")[0], 401)
+        first = self.login("admin", self.pw)[1]
+        second = self.login("admin", self.pw)[1]
+        token = json.loads(self.request("/api/session", first)[2])["csrf"]
+        fields = {
+            "current": self.pw,
+            "username": "owner",
+            "password": "other-password",
+            "confirm": "other-password",
+        }
+        data = json.dumps(fields)
+        for cookie, csrf, site in [
+            (second, token, "same-origin"),
+            (first, "", "same-origin"),
+            (first, token, "cross-site"),
+        ]:
+            self.assertEqual(
+                self.request("/api/account", cookie, data, csrf, site=site)[0], 403
+            )
+        self.assertEqual(
+            self.request(
+                "/api/account", first, json.dumps({**fields, "current": "wrong"}), token
+            )[0],
+            400,
+        )
+        self.srv.change_after = 0
+        with patch("server.persist_account", side_effect=OSError):
+            self.assertEqual(self.request("/api/account", first, data, token)[0], 500)
+        self.assertFalse(self.path.exists())
+        self.srv.change_after = 0
+        code, current, result = self.request("/api/account", first, data, token)
+        self.assertEqual(code, 200)
+        self.assertNotIn(current, [first, second])
+        self.assertNotEqual(json.loads(result)["csrf"], token)
+        self.assertEqual(self.request("/api/session", current)[0], 200)
+        for invalid in (first, second):
+            self.assertEqual(self.request("/api/session", invalid)[0], 401)
+        self.assertNotIn("other-password", self.path.read_text())
+        self.assertEqual(self.login("admin", self.pw)[0], 401)
+        self.assertEqual(self.login("owner", "other-password")[0], 303)
+        with Panel(0, self.seed, account_path=self.path) as restarted:
+            self.assertEqual(restarted.username, "owner")
+            self.assertEqual(restarted.credential, self.srv.credential)
+        with Panel(0, fresh_login()[1], account_path=self.path) as reset:
+            self.assertEqual(reset.username, "admin")
+
+    def test_name_only_and_preview(self):
+        cookie = self.login("admin", self.pw)[1]
+        token = json.loads(self.request("/api/session", cookie)[2])["csrf"]
+        self.assertEqual(self.request("/api/build", cookie, "{}", "")[0], 403)
+        self.assertEqual(self.request("/api/build", cookie, "{}", token)[0], 503)
+        payload = json.dumps({"username": "新账号", "current": self.pw})
+        self.assertEqual(self.request("/api/account", cookie, payload, token)[0], 200)
+        self.assertEqual(self.login("新账号", self.pw)[0], 303)
+
+    def test_worker_bridge(self):
+        cookie = self.login("admin", self.pw)[1]
+        if sys.platform == "linux":
+            backend = worker.Server(str(self.path.parent / "control"), worker.Request)
+        else:
+            # Exercise the same wire format and streaming path on platforms without AF_UNIX.
+            backend = socketserver.TCPServer(("127.0.0.1", 0), worker.Request)
+            tcp = patch(
+                "server.Handler.worker_socket",
+                lambda _: socket.socket(socket.AF_INET, socket.SOCK_STREAM),
+            )
+            tcp.start()
+            self.addCleanup(tcp.stop)
+        self.srv.worker = backend.server_address
+        with patch.object(worker, "WEB_RUNTIME", self.path.parent), backend:
+            backend.builder = worker.Builder(self.path.parent / "jobs")
+            threading.Thread(target=backend.serve_forever, daemon=True).start()
+            try:
+                self.assertEqual(self.request("/api/status", cookie)[0], 200)
+                token = json.loads(self.request("/api/session", cookie)[2])["csrf"]
+                with patch.object(ib, "environment", return_value=""):
+                    code, _, body = self.request(
+                        "/api/build", cookie, json.dumps(REQ), token
+                    )
+                self.assertEqual(code, 200)
+                ident = json.loads(body)["id"]
+                item = backend.builder.lookup(ident)
+                out = backend.builder.files / ident
+                out.mkdir()
+                (out / IMAGE).write_bytes(b"abc")
+                backend.builder.update(
+                    item, state="done", images=ib.collect(REQ, out, [IMAGE])
+                )
+                self.assertEqual(
+                    self.request("/api/download/" + ident + "/0", cookie)[2], b"abc"
+                )
+                address = "127.0.0.1:" + str(self.srv.server_port)
+                self.srv.next_try = 0
+                with (
+                    patch.object(
+                        sys, "stdin", io.StringIO("初始密码仅在此显示一次： " + self.pw)
+                    ),
+                    patch.object(sys, "argv", ["linux_smoke.py", address]),
+                ):
+                    linux_smoke.main()
+            finally:
+                backend.shutdown()

@@ -15,6 +15,8 @@ import {
   files,
 } from "./core.mjs";
 import { icon, mountIcons } from "./icons.mjs";
+import { initPanel } from "./panel.mjs";
+let panel;
 mountIcons();
 const $ = (id) => document.getElementById(id),
   all = (s) => [...document.querySelectorAll(s)];
@@ -89,12 +91,19 @@ function page(id) {
     if (active)
       text(
         "crumb",
-        { custom: "定制固件", history: "构建记录", private: "本地配置" }[id],
+        {
+          custom: "定制固件",
+          history: "构建记录",
+          private: "本地配置",
+          cache: "构建缓存",
+          settings: "用户管理",
+        }[id],
       );
   }
   $("sync").hidden = id !== "custom";
   if (id !== "private") $("privateForm").reset();
   if (id === "history") renderJobs();
+  panel?.visit(id);
   window.scrollTo(0, 0);
 }
 for (const btn of all("[data-page]"))
@@ -172,6 +181,7 @@ function error(err) {
 }
 function reset() {
   device = null;
+  panel?.syncMode();
   selected = new Set();
   available = new Set();
   loading = false;
@@ -378,14 +388,8 @@ async function choose(d, refresh = false) {
       $(id).disabled = false;
     $("manual").querySelector("button").disabled = false;
     $("download").disabled = !device.images.length;
-    const srv = info.server || {};
-    $("size").disabled = !srv.max_custom_rootfs_size_mb;
-    $("size").max = String(srv.max_custom_rootfs_size_mb || 0);
-    $("size").placeholder = srv.max_custom_rootfs_size_mb
-      ? `默认 · 最高 ${srv.max_custom_rootfs_size_mb} MB`
-      : "不支持调整";
-    $("ip").disabled = $("host").disabled = !srv.allow_defaults;
-    if (!srv.allow_defaults) $("ip").value = $("host").value = "";
+    syncOptions();
+    panel?.syncMode();
     // Keep the device's packages intact. LuCI is a selectable addition.
     if (!device.base.includes("luci") && !device.base.includes("luci-ssl"))
       selected.add("luci");
@@ -411,6 +415,71 @@ async function choose(d, refresh = false) {
     if (n === seq) error(err);
   }
 }
+function syncOptions() {
+  if (!device) return;
+  const local = panel?.isLocal();
+  const srv = info.server || {};
+  const max = local ? 4096 : srv.max_custom_rootfs_size_mb;
+  $("size").disabled = !max && !$("size").value;
+  $("size").max = String(max || 0);
+  $("size").placeholder = max ? "默认 · 最高 " + max + " MB" : "不支持调整";
+  for (const id of ["host", "ip"])
+    $(id).disabled = !local && !srv.allow_defaults && !$(id).value;
+  text(
+    "optionsNote",
+    local
+      ? "网络设置只发送到你的 w-ui 服务器。路由器密码请在本地配置页单独处理。"
+      : "网络设置将随请求提交给官方构建服务。密码请在本地配置页单独处理。",
+  );
+}
+
+function localRequest(preload = false) {
+  if (!device) throw Error("请先选择设备");
+  const p = { os, version, target: device.target, profile: device.id };
+  if (preload) return p;
+  const host = $("host").value.trim(),
+    ip = $("ip").value.trim(),
+    filesystem = $("fs").value,
+    size = $("size").value;
+  buildRequest({
+    version,
+    device,
+    packages: selected,
+    server: { allow_defaults: true, max_custom_rootfs_size_mb: 4096 },
+    host,
+    ip,
+    filesystem,
+    size,
+  });
+  return {
+    ...p,
+    packages: [...selected].sort(),
+    host,
+    ip,
+    filesystem,
+    size: Number(size),
+  };
+}
+
+async function restoreOfficial(req) {
+  const key = req.target + ":" + req.profile;
+  if (os !== req.os || version !== req.version || device?.key !== key)
+    await load(req.os, req.version, key);
+  if (os !== req.os || version !== req.version || device?.key !== key)
+    throw Error("官方目录未找到原设备或版本，请检查构建记录中的参数");
+  selected = new Set(req.packages);
+  $("host").value = req.host;
+  $("ip").value = req.ip;
+  $("size").value = req.size || "";
+  $("fs").value = req.filesystem;
+  updatePkgs();
+  if (req.filesystem && $("fs").value !== req.filesystem)
+    throw Error("官方目录不再支持原文件系统，请手动选择");
+  panel.changeMode("official");
+  page("custom");
+  $("build").click();
+}
+
 function summarize() {
   text("fOut", $("fs").value || "设备默认");
   text("sOut", $("size").value ? $("size").value + " MB" : "设备默认");
@@ -599,13 +668,14 @@ function jobStatus(j) {
   );
 }
 function renderJobs() {
-  text("jobCount", jobs.length || "");
+  text("jobCount", jobs.length + (panel?.count() || 0) || "");
+  $("jobs").hidden = !jobs.length && !!panel?.count();
   $("jobs").innerHTML =
     jobs
       .map(
         (j, i) => `<article class="job" data-job="${i}">
    <div class="line"><h2>${esc(j.label)}</h2><span class="state ${esc(j.state)}">${esc(jobStatus(j))}</span></div>
-   <p>${providers[j.os]} ${[j.request.version, j.request.target, j.request.profile].filter(Boolean).map(esc).join(" · ")}</p>
+   <p>官方构建 · ${providers[j.os]} ${[j.request.version, j.request.target, j.request.profile].filter(Boolean).map(esc).join(" · ")}</p>
    <div class="dim">${esc(new Date(j.time).toLocaleString("zh-CN", { hour12: false }))} · ${j.recovered ? "从官方任务地址恢复" : "选装 " + j.request.packages.length + " 个软件包"}</div>
    ${j.error ? `<div class="alert">${esc(j.error)}</div>` : ""}
    <div class="actions">${j.state === "done" ? '<button class="primary" data-do="get">下载固件</button>' : ""}
@@ -792,6 +862,7 @@ $("jobs").onclick = (e) => {
 };
 click("build", () => {
   try {
+    if (panel?.isLocal()) return panel.confirmLocal(false);
     const request = buildRequest({
       version,
       device,
@@ -848,6 +919,23 @@ click("build", () => {
     toast(err.message);
   }
 });
+if (document.querySelector('meta[name="w-ui-session"]'))
+  panel = initPanel({
+    $,
+    all,
+    text,
+    esc,
+    icon,
+    toast,
+    modal,
+    close,
+    page,
+    localRequest,
+    syncOptions,
+    restoreOfficial,
+    downloadList,
+    renderJobs,
+  });
 renderJobs();
 jobs
   .filter((j) => j.state === "pending")

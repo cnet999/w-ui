@@ -1049,3 +1049,197 @@ pre {
     padding: 0 5px;
   }
 }
+/* Build location, server storage and account settings */
+#builderChoice {
+  margin-top: 18px;
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+}
+#builderChoice .line {
+  margin-bottom: 9px;
+  font-size: 13px;
+}
+#builderChoice .seg {
+  height: 44px;
+}
+#builderChoice .seg button:before {
+  display: none;
+}
+#builderChoice .seg svg {
+  width: 16px;
+  height: 16px;
+}
+#builderChoice .seg [aria-pressed="true"] {
+  color: var(--sea);
+}
+#modeInfo {
+  font-size: 12px;
+  margin-top: 9px;
+}
+#modeInfo.warning {
+  color: var(--warn);
+}
+#fallback {
+  margin-top: 10px;
+}
+#identity,
+.cache-row b {
+  overflow-wrap: anywhere;
+}
+#identity {
+  display: block;
+  max-width: 119px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#saveAccount {
+  margin-top: 22px;
+}
+.advice p {
+  line-height: 1.8;
+  margin-top: 16px;
+}
+#localJobs:not(:empty) {
+  margin-bottom: 20px;
+}
+.job .line {
+  flex-wrap: wrap;
+}
+.job h2 {
+  min-width: 0;
+}
+.job h2 .tag {
+  white-space: nowrap;
+}
+.job .alert {
+  max-height: 15em;
+  overflow: auto;
+}
+.usage {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 22px 0 15px;
+}
+.usage > div {
+  background: var(--soft);
+  padding: 17px;
+  border-radius: 10px;
+}
+.usage span,
+.cache-row small {
+  display: block;
+  font-size: 12px;
+  color: var(--dim);
+}
+.usage strong {
+  display: block;
+  font-size: 22px;
+  margin-top: 6px;
+}
+.usage > div:first-child strong {
+  color: var(--sea);
+}
+.cache-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-top: 17px;
+  border-top: 1px solid var(--line);
+  margin-top: 17px;
+}
+.cache-row .symbol {
+  color: var(--sea);
+  background: var(--ice);
+  padding: 10px;
+  display: grid;
+  border-radius: 10px;
+}
+.cache-row .copy {
+  flex: 1;
+  min-width: 0;
+}
+.cache-row .outline {
+  font-size: 13px;
+  height: 34px;
+}
+@media (max-width: 900px) {
+  nav button {
+    font-size: 13px;
+    padding: 7px 8px;
+  }
+}
+@media (max-width: 760px) {
+  .rail {
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 14px 12px 10px;
+  }
+  .rail .brand small {
+    display: block;
+  }
+  .rail nav {
+    width: 100%;
+    gap: 2px;
+  }
+  .rail nav button {
+    flex: 1;
+    justify-content: center;
+    padding: 7px 0;
+    white-space: nowrap;
+  }
+  header {
+    position: absolute;
+    top: 6px;
+    right: 10px;
+    border: 0;
+    min-height: 45px;
+    z-index: 3;
+    padding: 0;
+  }
+  .crumb,
+  #jobCount {
+    display: none;
+  }
+}
+@media (max-width: 580px) {
+  .rail nav button {
+    flex-direction: column;
+    font-size: 12px;
+    gap: 4px;
+  }
+  .rail nav button svg {
+    width: 18px;
+  }
+  #sync span {
+    display: none;
+  }
+  .usage {
+    gap: 5px;
+  }
+  .usage > div {
+    padding: 10px 5px;
+    text-align: center;
+  }
+  .usage strong {
+    font-size: clamp(12px, 3.5vw, 18px);
+  }
+  .usage span {
+    font-size: 11px;
+  }
+  .cache-row .symbol {
+    display: none;
+  }
+  .cache-row .copy b {
+    white-space: normal;
+  }
+  #history .title .actions {
+    flex-wrap: wrap;
+  }
+  #history .title .outline {
+    height: 36px;
+    font-size: 13px;
+    padding: 0 10px;
+  }
+}

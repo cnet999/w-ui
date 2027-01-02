@@ -208,6 +208,32 @@ class Archive(unittest.TestCase):
             exec(program, {})  # noqa: S102 - exercise the checked-in bootstrap with mocked I/O
             run.assert_called_once()
 
+    def test_upgrade_from_fixed_file_list(self):
+        # The old archive includes new manage.py and install.sh, but no worker.py.
+        import tempfile
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(manage, "HERE", Path(tmp)),
+            mock.patch.object(manage.sys, "platform", "linux"),
+            mock.patch.object(manage.os, "geteuid", return_value=0, create=True),
+            mock.patch.object(Path, "is_dir", return_value=True),
+            mock.patch.object(manage.os, "execve", side_effect=SystemExit) as restart,
+        ):
+            with self.assertRaises(SystemExit):
+                manage.main(["install", "example/w-ui", "v1.2.0"])
+            self.assertEqual(
+                restart.call_args.args[1],
+                ["bash", str(Path(tmp) / "install.sh"), "example/w-ui", "v1.2.0"],
+            )
+            self.assertEqual(restart.call_args.args[2]["WUI_RELOAD_INSTALLER"], "1")
+            with (
+                mock.patch.dict(manage.os.environ, {"WUI_RELOAD_INSTALLER": "1"}),
+                self.assertRaisesRegex(SystemExit, "不完整"),
+            ):
+                manage.main(["install", "example/w-ui", "v1.2.0"])
+            restart.assert_called_once()
+
     def test_archive(self):
         self.bootstrap()
 
@@ -237,14 +263,17 @@ class Archive(unittest.TestCase):
                     CURRENT=root / "current",
                     LOGIN=conf / "login",
                 ),
-                mock.patch.object(manage, "run"),
+                mock.patch.object(manage, "run", return_value=mock.Mock(returncode=0)),
                 mock.patch.object(manage, "wait_ready") as wait,
                 mock.patch.object(manage, "show_login"),
             ):
                 manage.install([])
+                manage.save_listener("::1", 18443)
+                self.assertTrue(manage.builder_unit().is_file())
                 key = manage.LOGIN.read_bytes()
                 manage.install(["demo/project", "main"])
                 self.assertEqual(manage.LOGIN.read_bytes(), key)
+                self.assertEqual(manage.read_listener(), ("::1", 18443))
                 old = manage.CURRENT.resolve()
                 wait.side_effect = RuntimeError("rollback")
                 with self.assertRaisesRegex(RuntimeError, "rollback"):
@@ -253,5 +282,6 @@ class Archive(unittest.TestCase):
                 manage.guard(True)
                 with mock.patch("builtins.input", return_value="DELETE"):
                     manage.uninstall()
+                self.assertFalse(manage.builder_unit().exists())
                 self.assertFalse(root.exists())
                 self.assertFalse(conf.exists())

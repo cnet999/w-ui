@@ -34,7 +34,8 @@ if len(data)>limit:
 with tempfile.TemporaryDirectory(prefix="w-ui-") as tmp:
     base=pathlib.Path(tmp)
     files={"server.py","login.html","manage.py","w-ui.service","install.sh",
-           "site/index.html","site/app.mjs","site/core.mjs","site/icons.mjs",
+           "imagebuilder.py","worker.py","w-ui-builder.service",
+           "site/index.html","site/app.mjs","site/panel.mjs","site/core.mjs","site/icons.mjs",
            "site/style.css","site/device.svg","site/logo.svg"}
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
         for item in archive:

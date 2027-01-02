@@ -4,7 +4,8 @@ export const providers = Object.freeze({
 });
 export const safe = (s) =>
   typeof s === "string" && /^[A-Za-z0-9_][A-Za-z0-9_,.-]*$/.test(s);
-export const targetOK = (s) => typeof s === "string" && /^\w+\/\w+$/.test(s);
+export const targetOK = (s) =>
+  typeof s === "string" && /^[\w-]+\/[\w-]+$/.test(s);
 export function urls(os, version) {
   if (!Object.hasOwn(providers, os) || (version && !safe(version)))
     throw Error("系统或版本无效");
@@ -117,7 +118,7 @@ export function feeds(release, p) {
   return paths;
 }
 export const validPkg = (s) =>
-  typeof s === "string" && /^[a-zA-Z0-9_][\w.,-]*$/.test(s);
+  typeof s === "string" && /^[a-zA-Z0-9_][\w.,+-]*$/.test(s);
 export function buildRequest({
   version,
   device,
@@ -136,7 +137,7 @@ export function buildRequest({
     profile: device.id,
     packages: [...new Set(packages)].sort(),
     diff_packages: false,
-    client: "w-ui/1.1.0",
+    client: "w-ui/1.2.0",
   };
   if (req.packages.some((p) => !validPkg(p))) throw Error("请检查软件包名称");
   if (size) {

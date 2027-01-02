@@ -2,13 +2,19 @@ name: 检查与部署命令
 on:
   push:
   workflow_dispatch:
+    inputs:
+      imagebuilder:
+        description: "在临时 Linux 主机上实际构建两次 x86/64 固件（可选）"
+        type: choice
+        default: none
+        options: ['none', 'openwrt', 'immortalwrt']
   pull_request:
 permissions:
   contents: read
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
         with:
@@ -19,18 +25,23 @@ jobs:
           node --test tests/core.test.mjs
           python3 -m unittest discover -s tests -v
       - name: 在临时 Linux 运行器验证安装、升级、重置和卸载
+        env:
+          PROVIDER: ${{ inputs.imagebuilder || 'none' }}
         run: |
           set -euo pipefail
-          sudo bash install.sh >/dev/null
-          sudo systemctl is-active w-ui.service
-          curl -fsS http://127.0.0.1:8877/ | grep 'action="/login"'
+          skip=1
+          if [[ "$PROVIDER" != "none" ]]; then skip=0; fi
+          sudo env WUI_SKIP_DEPS=$skip WUI_PORT=18987 bash install.sh | python3 tests/linux_smoke.py 127.0.0.1:18987 "$PROVIDER"
+          sudo systemctl is-active w-ui.service w-ui-builder.service
           sudo /usr/local/bin/w-ui status
-          sudo bash install.sh >/dev/null
-          sudo /usr/local/bin/w-ui reset >/dev/null
+          sudo env WUI_SKIP_DEPS=1 bash install.sh >/dev/null
+          sudo /usr/local/bin/w-ui listen | grep '18987'
+          sudo /usr/local/bin/w-ui reset | python3 tests/linux_smoke.py 127.0.0.1:18987
           printf 'DELETE\n' | sudo /usr/local/bin/w-ui uninstall
           test ! -e /opt/w-ui
           test ! -e /etc/w-ui
           test ! -e /etc/systemd/system/w-ui.service
+          test ! -e /etc/systemd/system/w-ui-builder.service
           test ! -L /usr/local/bin/w-ui
       - name: 生成本仓库专用安装命令
         if: github.event_name != 'pull_request'

@@ -1,0 +1,32 @@
+[Unit]
+Description=w-ui local ImageBuilder queue
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=w-ui-builder
+RuntimeDirectory=w-ui-builder
+RuntimeDirectoryMode=0755
+StateDirectory=w-ui-builder
+StateDirectoryMode=0700
+WorkingDirectory=/opt/w-ui/current
+ExecStart=/usr/bin/python3 -I -B /opt/w-ui/current/worker.py
+Restart=on-failure
+RestartSec=3
+Nice=10
+CPUWeight=25
+IOWeight=25
+TasksMax=256
+UMask=0022
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+LockPersonality=true

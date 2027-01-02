@@ -1,4 +1,5 @@
 const paths = {
+  user: "M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM4 21v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2",
   sliders: "M4 7h6m4 0h6M4 17h9m4 0h3 M10 5v4h4V5z M13 15v4h4v-4z",
   history: "M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v5l3 2",
   lock: "M5 10h14v11H5z M8 10V7a4 4 0 0 1 8 0v3m-4 5v2",

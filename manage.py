@@ -3,6 +3,7 @@
 
 import json
 import os
+import platform
 import shutil
 import socket
 import subprocess
@@ -26,12 +27,74 @@ STAMP = ROOT / ".w-ui-personal"
 MARKER = "w-ui static 1"
 FILES = [
     "server.py",
+    "worker.py",
+    "imagebuilder.py",
+    "w-ui-builder.service",
     "manage.py",
     "login.html",
     "w-ui.service",
     "install.sh",
     *("site/" + f for f in SITE),
 ]
+
+
+def builder_unit():
+    return UNIT.with_name("w-ui-builder.service")
+
+
+def dependencies():
+    if platform.machine() not in ("x86_64", "amd64"):
+        print("本机不支持官方 Linux x86_64 ImageBuilder，仍可使用官方构建。")
+        return
+    packages = [
+        "ca-certificates",
+        "make",
+        "gawk",
+        "perl",
+        "rsync",
+        "unzip",
+        "file",
+        "zstd",
+        "xz-utils",
+        "bzip2",
+        "tar",
+        "patch",
+        "wget",
+        "curl",
+        "gzip",
+        "coreutils",
+        "findutils",
+        "diffutils",
+        "util-linux",
+        "debianutils",
+        "libstdc++6",
+        "python3",
+        "python3-setuptools",
+        "openssl",
+        "libtinfo6",
+    ]
+    if not shutil.which("apt-get"):
+        print("请用系统包管理器安装等价的构建依赖：", " ".join(packages))
+        return
+
+    def apt(*args):
+        return (
+            subprocess.run(
+                ["apt-get", *args],
+                check=False,
+                env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"},
+                stdin=subprocess.DEVNULL,
+            ).returncode
+            == 0
+        )
+
+    if not apt("update") or not apt(
+        "install", "--no-install-recommends", "-y", *packages
+    ):
+        print(
+            "构建依赖未装齐，面板仍可使用。请检查软件源后执行 sudo w-ui deps。",
+            file=sys.stderr,
+        )
 
 
 def run(*args, check=True):
@@ -60,7 +123,9 @@ def read_listener():
             key, sep, value = line.partition("=")
             if sep and key in ("WUI_HOST", "WUI_PORT"):
                 values[key] = value
-    return endpoint(values.get("WUI_HOST", DEFAULT_HOST), values.get("WUI_PORT", DEFAULT_PORT))
+    return endpoint(
+        values.get("WUI_HOST", DEFAULT_HOST), values.get("WUI_PORT", DEFAULT_PORT)
+    )
 
 
 def save_listener(host, port):
@@ -68,10 +133,22 @@ def save_listener(host, port):
     atomic(CONF / "listen.env", f"WUI_HOST={host}\nWUI_PORT={port}\n".encode(), 0o600)
 
 
-def wait_ready():
+def builder_ready():
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(1)
+        s.connect("/run/w-ui-builder/control")
+        s.sendall(b'{"action":"ping","data":{}}\n')
+        with s.makefile("rb") as f:
+            try:
+                return json.loads(f.readline(128)) == {"ok": True}
+            except ValueError:
+                return False
+
+
+def wait_ready(check_builder=False):
     host, port = read_listener()
     probe_host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
-    url = f"http://{address(probe_host,port)}/"
+    url = f"http://{address(probe_host, port)}/"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for _ in range(24):
         try:
@@ -82,12 +159,13 @@ def wait_ready():
                         "is-active", "--quiet", "w-ui.service", check=False
                     ).returncode
                     == 0
+                    and (not check_builder or builder_ready())
                 ):
                     return
         except OSError:
             pass
         time.sleep(0.5)
-    raise RuntimeError("面板健康检查失败，请检查 journalctl -u w-ui")
+    raise RuntimeError("服务健康检查失败，请检查 journalctl -u w-ui -u w-ui-builder")
 
 
 def listen(args, interactive=False):
@@ -95,8 +173,10 @@ def listen(args, interactive=False):
     print("当前监听", address(*current))
     if interactive:
         print("输入本机网卡 IP，0.0.0.0 表示全部 IPv4 网卡，:: 表示 IPv6 通配地址。")
-        args = [input(f"监听 IP [{current[0]}]：").strip() or current[0],
-                input(f"监听端口 [{current[1]}]：").strip() or current[1]]
+        args = [
+            input(f"监听 IP [{current[0]}]：").strip() or current[0],
+            input(f"监听端口 [{current[1]}]：").strip() or current[1],
+        ]
     if not args:
         return
     if len(args) != 2:
@@ -115,13 +195,15 @@ def listen(args, interactive=False):
         run("reset-failed", "w-ui.service", check=False)
         run("restart", "w-ui.service")
         wait_ready()
-        raise SystemExit(f"新地址启动失败，已恢复 {address(*current)}。请检查本机网卡和端口占用。") from exc
+        raise SystemExit(
+            f"新地址启动失败，已恢复 {address(*current)}。请检查本机网卡和端口占用。"
+        ) from exc
     print("新监听地址", address(*requested))
     print("请在 Lucky 中把后端指向可达的服务器 IP 与该端口。")
 
 
 def guard(installed):
-    for p in (ROOT, CONF, UNIT, STAMP, LOGIN, CONF / "listen.env"):
+    for p in (ROOT, CONF, UNIT, builder_unit(), STAMP, LOGIN, CONF / "listen.env"):
         if p.is_symlink():
             raise RuntimeError(f"拒绝覆盖符号链接 {p}")
     if installed:
@@ -135,11 +217,19 @@ def guard(installed):
             and CLI.is_symlink()
             and os.readlink(CLI) == str(CURRENT / "manage.py")
             and UNIT.is_file()
+            and (
+                not builder_unit().exists()
+                or (
+                    (CURRENT / builder_unit().name).is_file()
+                    and builder_unit().read_bytes()
+                    == (CURRENT / builder_unit().name).read_bytes()
+                )
+            )
             and UNIT.read_bytes() == (CURRENT / "w-ui.service").read_bytes()
         ):
             raise RuntimeError("现有安装不匹配，已停止操作")
     else:
-        for p in (ROOT, CONF, UNIT, CLI):
+        for p in (ROOT, CONF, UNIT, builder_unit(), CLI):
             if os.path.lexists(p):
                 raise RuntimeError(f"路径已被占用，请检查 {p}")
 
@@ -160,8 +250,10 @@ def install(source):
     if updating:
         host, port = read_listener()
     else:
-        host, port = endpoint(os.environ.get("WUI_HOST", DEFAULT_HOST),
-                              os.environ.get("WUI_PORT", DEFAULT_PORT))
+        host, port = endpoint(
+            os.environ.get("WUI_HOST", DEFAULT_HOST),
+            os.environ.get("WUI_PORT", DEFAULT_PORT),
+        )
         with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind((host, port))
@@ -172,6 +264,7 @@ def install(source):
         os.chmod(ROOT, 0o755)
     stage = Path(tempfile.mkdtemp(prefix="release-", dir=ROOT))
     switched = False
+    previous_builder = builder_unit().read_bytes() if builder_unit().is_file() else None
     try:
         os.chmod(stage, 0o755)
         (stage / "site").mkdir()
@@ -191,11 +284,19 @@ def install(source):
         switch(stage)
         switched = True
         atomic(UNIT, (stage / "w-ui.service").read_bytes(), 0o644)
+        atomic(builder_unit(), (stage / builder_unit().name).read_bytes(), 0o644)
         run("daemon-reload")
+        run("restart", builder_unit().name)
         run("enable", "w-ui.service")
         run("restart", "w-ui.service")
-        wait_ready()
+        wait_ready(check_builder=True)
     except BaseException:
+        if switched:
+            run("stop", builder_unit().name, check=False)
+            if previous_builder is not None:
+                atomic(builder_unit(), previous_builder, 0o644)
+            else:
+                builder_unit().unlink(missing_ok=True)
         if old:
             if switched:
                 switch(old)
@@ -221,7 +322,7 @@ def install(source):
         raise
     if old:
         shutil.rmtree(old)
-    print("w-ui 1.1.0 已就绪，当前监听", address(host, port))
+    print("w-ui 1.2.0 已就绪，当前监听", address(host, port))
     if not updating:
         show_login(pw)
     print("管理命令：sudo w-ui，选择 6 可修改监听地址和端口")
@@ -232,7 +333,10 @@ def uninstall():
         return
     current = CURRENT.resolve()
     run("disable", "--now", "w-ui.service")
+    run("stop", builder_unit().name, check=False)
+    run("clean", "--what=state", "w-ui.service", check=False)
     UNIT.unlink()
+    builder_unit().unlink(missing_ok=True)
     run("daemon-reload")
     CLI.unlink()
     CURRENT.unlink()
@@ -245,7 +349,9 @@ def uninstall():
             p.rmdir()
         except OSError:
             print("保留包含其他文件的目录", p)
-    print("w-ui 已卸载。浏览器中的构建记录可在本机单独清除。")
+    print(
+        "w-ui 已卸载。构建记录、固件及缓存保留在 /var/lib/w-ui-builder，重装后可管理。"
+    )
 
 
 def main(args):
@@ -254,12 +360,26 @@ def main(args):
     if not Path("/run/systemd/system").is_dir():
         raise SystemExit("需要 systemd")
     if args and args[0] == "install":
+        # v1.0/1.1 extract a fixed subset. Re-run the downloaded installer once
+        # to fetch the entire runtime before touching the running installation.
+        if len(args) == 3 and not (HERE / "worker.py").is_file():
+            if os.environ.get("WUI_RELOAD_INSTALLER"):
+                sys.exit("升级包不完整，原有服务保持不变")
+            os.execve(
+                "/bin/bash",
+                ["bash", str(HERE / "install.sh"), *args[1:]],
+                {**os.environ, "WUI_RELOAD_INSTALLER": "1"},
+            )
+        if os.environ.get("WUI_SKIP_DEPS") != "1" and not builder_unit().exists():
+            dependencies()
         install(args[1:])
         return
     guard(True)
     if not args:
-        print("w-ui 1.1.0  当前监听", address(*read_listener()))
-        print("1 状态   2 重启   3 升级   4 重置密码   5 卸载   6 修改监听地址和端口   0 退出")
+        print("w-ui 1.2.0  当前监听", address(*read_listener()))
+        print(
+            "1 状态   2 重启   3 升级   4 重置密码   5 卸载   6 修改监听地址和端口   7 安装构建依赖   0 退出"
+        )
         cmd = {
             "1": "status",
             "2": "restart",
@@ -267,17 +387,23 @@ def main(args):
             "4": "reset",
             "5": "uninstall",
             "6": "listen",
+            "7": "deps",
         }.get(input("请选择："))
         if not cmd:
             return
     else:
         cmd = args[0]
-    if cmd == "listen":
+    if cmd == "deps":
+        dependencies()
+    elif cmd == "listen":
         listen(args[1:], interactive=not args)
     elif cmd in ("status", "start", "stop", "restart"):
         if cmd == "status":
             print("当前监听", address(*read_listener()), flush=True)
-        sys.exit(run("--no-pager", cmd, "w-ui.service", check=False).returncode)
+        units = ["w-ui.service"]
+        if cmd in ("status", "stop", "start"):
+            units.append(builder_unit().name)
+        sys.exit(run("--no-pager", cmd, *units, check=False).returncode)
     elif cmd == "upgrade":
         source = args[1:] or json.loads((CURRENT / "origin.json").read_text())
         if not source:
@@ -301,7 +427,7 @@ def main(args):
         uninstall()
     else:
         sys.exit(
-            "w-ui status | start | stop | restart | listen [IP PORT] | upgrade [OWNER/REPO ref] | reset | uninstall"
+            "w-ui deps | status | start | stop | restart | listen [IP PORT] | upgrade [OWNER/REPO ref] | reset | uninstall"
         )
 
 
