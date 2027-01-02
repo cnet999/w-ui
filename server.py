@@ -29,7 +29,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 import imagebuilder as ib
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 REPO_SLUG = "cnet999/w-ui"
 PUBLIC = ("/logo.svg", "/style.css")
 MIME = {
@@ -416,7 +416,55 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError) as exc:
             return self.json_reply({"error": f"检查更新失败：{exc}"}, 502)
 
-    def local(self, action, data):
+    def upload_package(self):
+        token = self.authenticated()
+        if not token:
+            return self.json_reply({"error": "请重新登录"}, 401)
+        csrf = self.headers.get("X-WUI-CSRF", "")
+        if not csrf.isascii() or not hmac.compare_digest(csrf, self.server.csrf(token)):
+            return self.json_reply({"error": "请求校验失败，请刷新页面"}, 403)
+        if not self.server.worker:
+            return self.json_reply(
+                {"error": "预览模式未连接构建服务，请在 Linux 服务器安装 w-ui。"}, 503
+            )
+        raw_name = urllib.parse.unquote(self.headers.get("X-WUI-Filename", "")).strip()
+        if not ib.PKG_FILE.fullmatch(raw_name):
+            return self.json_reply({"error": "仅支持上传有效的 .ipk 或 .apk 文件"}, 400)
+        size_hdr = self.headers.get("Content-Length", "")
+        if not size_hdr.isdecimal() or not 1 <= int(size_hdr) <= 64 * 1024 * 1024:
+            return self.json_reply({"error": "文件大小须在 1 字节至 64 MiB 之间"}, 400)
+        size = int(size_hdr)
+        try:
+            with self.worker_socket() as sock:
+                sock.settimeout(300)
+                self.connection.settimeout(300)
+                sock.connect(self.server.worker)
+                header = (
+                    json.dumps(
+                        {"action": "upload_pkg", "data": {"name": raw_name, "size": size}},
+                        ensure_ascii=False,
+                    ).encode()
+                    + b"\n"
+                )
+                sock.sendall(header)
+                remaining = size
+                while remaining > 0:
+                    chunk = self.rfile.read(min(256 * 1024, remaining))
+                    if not chunk:
+                        return self.json_reply({"error": "上传连接中断"}, 400)
+                    sock.sendall(chunk)
+                    remaining -= len(chunk)
+                with sock.makefile("rb") as stream:
+                    result = json.loads(stream.readline(1024 * 1024))
+                    if "error" in result:
+                        return self.json_reply(result, 400)
+                    return self.json_reply(result)
+        except (OSError, ValueError):
+            return self.json_reply(
+                {"error": "本地构建服务不可用，请检查 sudo w-ui status。"}, 503
+            )
+
+    def local(self, action, data, timeout=20):
         if not self.server.worker:
             return self.json_reply(
                 {"error": "预览模式未连接构建服务，请在 Linux 服务器安装 w-ui。"}, 503
@@ -424,7 +472,7 @@ class Handler(BaseHTTPRequestHandler):
         sent = False
         try:
             with self.worker_socket() as sock:
-                sock.settimeout(20)
+                sock.settimeout(timeout)
                 sock.connect(self.server.worker)
                 payload = json.dumps(
                     {"action": action, "data": data}, ensure_ascii=False
@@ -514,6 +562,8 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def api_post(self):
+        if self.path == "/api/packages/upload":
+            return self.upload_package()
         token = self.authenticated()
         if not token:
             return self.json_reply({"error": "请重新登录"}, 401)
@@ -542,6 +592,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.local("save_settings", data)
         if self.path == "/api/webhook-test":
             return self.local("webhook_test", data)
+        if self.path == "/api/packages/fetch":
+            return self.local("fetch_package", data, timeout=180)
+        if self.path == "/api/packages/delete":
+            return self.local("delete_package", data)
         if self.path in (
             "/api/build",
             "/api/preload",
@@ -565,6 +619,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json_reply({"error": "登录已过期"}, 401)
             if path == "/api/session":
                 return self.json_reply(self.server.session_info(token))
+            if path == "/api/packages":
+                if not self.server.worker:
+                    return self.json_reply({"packages": [], "preview": True})
+                return self.local("list_packages", {})
+            if path == "/api/feed-packages":
+                if not self.server.worker:
+                    return self.json_reply({"feeds": [], "packages": {}, "local_files": []})
+                q = parse_qs(parsed.query)
+                return self.local(
+                    "feed_packages",
+                    {
+                        "os": q.get("os", [""])[0],
+                        "version": q.get("version", [""])[0],
+                        "arch": q.get("arch", [""])[0],
+                        "refresh": q.get("refresh", [""])[0] == "1",
+                    },
+                    timeout=45,
+                )
             if path == "/api/settings":
                 if not self.server.worker:
                     return self.json_reply({"preview": True})

@@ -12,6 +12,9 @@ import {
   decodeBuild,
   privateScript,
   detectConflicts,
+  detectProxyHints,
+  imageGuide,
+  firmwareSelectionTips,
   imagePurpose,
   validateExtraFile,
 } from "../site/core.mjs";
@@ -193,4 +196,21 @@ test("supports safe package exclusions, conflict detection, custom scripts, extr
   assert.equal(validateExtraFile("/etc/banner", "hello").path, "/etc/banner");
   assert.throws(() => validateExtraFile("/etc/../passwd", "x"));
   assert.throws(() => validateExtraFile("/tmp/evil", "x"));
+  const hints = detectProxyHints(
+    ["luci-app-passwall2"],
+    ["base-files", "dnsmasq"],
+    ["dnsmasq-full"],
+  );
+  assert.equal(hints.length, 1);
+  assert.equal(hints[0].canAddFull, true);
+  const g1 = imageGuide({ name: "openwrt-x86-64-generic-squashfs-combined-efi.img.gz", type: "combined-efi", filesystem: "squashfs" });
+  assert.equal(g1.recommended, true);
+  assert.match(g1.detail, /UEFI/);
+  const tips = firmwareSelectionTips([
+    { name: "openwrt-squashfs-sysupgrade.bin", type: "sysupgrade", filesystem: "squashfs" },
+    { name: "openwrt-ext4-sysupgrade.bin", type: "sysupgrade", filesystem: "ext4" },
+    { name: "openwrt-squashfs-factory.bin", type: "factory", filesystem: "squashfs" },
+  ]);
+  assert.ok(tips.some((t) => t.includes("SquashFS vs EXT4")));
+  assert.ok(tips.some((t) => t.includes("factory")));
 });

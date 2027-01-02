@@ -1486,3 +1486,71 @@ textarea:focus {
   font-size: 13px;
   padding: 0 12px;
 }
+/* v1.4.0 third-party feeds, local packages & firmware download guide */
+.guide-box {
+  background: var(--soft);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 13px 15px;
+  margin-bottom: 14px;
+  font-size: 12px;
+}
+.guide-box b {
+  display: block;
+  font-size: 13px;
+  margin-bottom: 6px;
+}
+.guide-box ul {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--text);
+}
+.guide-box li {
+  margin-bottom: 5px;
+}
+.guide-box li:last-child {
+  margin-bottom: 0;
+}
+.purpose.rec {
+  background: var(--hint);
+  color: var(--good);
+}
+.file-guide {
+  font-size: 12px;
+  color: var(--text);
+  margin: 4px 0 6px;
+  line-height: 1.5;
+}
+.feed-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  margin-top: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--soft);
+  font-size: 12px;
+}
+.feed-row .copy {
+  flex: 1;
+  min-width: 180px;
+}
+.feed-row .actions {
+  gap: 6px;
+}
+.feed-row .outline {
+  height: 30px;
+  font-size: 12px;
+  padding: 0 10px;
+}
+#thirdPartyCard .line {
+  flex-wrap: wrap;
+}
+#thirdPartyCard .outline {
+  height: 34px;
+  font-size: 13px;
+  padding: 0 12px;
+}

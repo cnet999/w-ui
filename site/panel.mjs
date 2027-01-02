@@ -29,6 +29,7 @@ export function initPanel({
   restoreOfficial,
   downloadList,
   renderJobs,
+  onFeedsUpdated,
 }) {
   let session,
     mode = "official",
@@ -36,6 +37,8 @@ export function initPanel({
     local = [],
     caches = [],
     serverSettings = {},
+    customFeeds = [],
+    localPkgs = [],
     issue = "正在连接构建服务…",
     serverTime = 0,
     counter = 0,
@@ -77,6 +80,7 @@ export function initPanel({
     if (data.version && $("verTag")) text("verTag", "v" + data.version);
     $("previewNote").hidden = !data.preview;
     $("serverSettingsWrap").hidden = !!data.preview;
+    if ($("openFeeds")) $("openFeeds").hidden = !!data.preview;
     if (view !== "settings" || !$("loginName").value)
       $("loginName").value = session.username;
   }
@@ -130,9 +134,262 @@ export function initPanel({
         $("webhookUrl").value = cfg.webhook_url || "";
         $("keepJobs").value = String(cfg.keep_jobs || 0);
         $("keepDays").value = String(cfg.keep_days || 0);
+        $("allowUnsignedFeeds").checked = cfg.allow_unsigned_feeds !== false;
+        customFeeds = Array.isArray(cfg.custom_feeds) ? [...cfg.custom_feeds] : [];
+        renderCustomFeeds();
       }
     } catch {}
   }
+
+  const FEED_PRESETS = {
+    passwall: [
+      {
+        name: "passwall_packages",
+        url: "https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-{release}/{arch}/passwall_packages",
+        os: "",
+        key_url: "",
+        enabled: true,
+      },
+      {
+        name: "passwall_luci",
+        url: "https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-{release}/{arch}/passwall_luci",
+        os: "",
+        key_url: "",
+        enabled: true,
+      },
+    ],
+    passwall2: [
+      {
+        name: "passwall_packages",
+        url: "https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-{release}/{arch}/passwall_packages",
+        os: "",
+        key_url: "",
+        enabled: true,
+      },
+      {
+        name: "passwall2",
+        url: "https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-{release}/{arch}/passwall2",
+        os: "",
+        key_url: "",
+        enabled: true,
+      },
+    ],
+    nikki: [
+      {
+        name: "nikki",
+        url: "https://nikkinikki.pages.dev/openwrt-{release}/{arch}/nikki",
+        os: "",
+        key_url: "",
+        enabled: true,
+      },
+    ],
+  };
+
+  async function saveFeedsNow(nextFeeds, allowUnsigned = $("allowUnsignedFeeds").checked) {
+    const saved = await api("settings", {
+      custom_feeds: nextFeeds,
+      allow_unsigned_feeds: allowUnsigned,
+    });
+    serverSettings = saved;
+    customFeeds = Array.isArray(saved.custom_feeds) ? [...saved.custom_feeds] : [];
+    renderCustomFeeds();
+    onFeedsUpdated?.();
+  }
+
+  function renderCustomFeeds() {
+    const el = $("customFeedsList");
+    if (!el) return;
+    el.innerHTML =
+      customFeeds
+        .map(
+          (f, i) => `<div class="feed-row">
+        <div class="copy"><b>${esc(f.name)} ${f.enabled ? '<span class="purpose rec">已启用</span>' : '<span class="purpose">已停用</span>'}${f.os ? ` <span class="tag">${esc(providers[f.os] || f.os)}</span>` : ""}</b>
+        <small>${esc(f.url)}</small></div>
+        <div class="actions">
+          <button type="button" class="outline" data-feed-toggle="${i}">${f.enabled ? "停用" : "启用"}</button>
+          <button type="button" class="plain" data-feed-del="${i}" aria-label="删除软件源">${icon("trash")}</button>
+        </div></div>`,
+        )
+        .join("") || '<div class="dim" style="margin-top:8px">暂未配置第三方软件源，可点击上方快捷模板一键添加。</div>';
+  }
+
+  $("feedPresets").onclick = async (e) => {
+    const presetKey = e.target.closest("[data-feed-preset]")?.dataset.feedPreset;
+    if (!presetKey) return;
+    const toAdd = FEED_PRESETS[presetKey] || [];
+    const next = [...customFeeds];
+    let added = 0;
+    for (const item of toAdd) {
+      if (!next.some((x) => x.name === item.name)) {
+        next.push({ ...item });
+        added++;
+      }
+    }
+    if (!added) return toast("该预设软件源已在列表中");
+    try {
+      await saveFeedsNow(next);
+      toast(`已添加 ${added} 个第三方软件源并同步索引`);
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+  $("addCustomFeed").onclick = () => {
+    modal(
+      "添加自定义第三方软件源",
+      `<form id="addFeedForm">
+        <p>仅支持 HTTPS 地址，可使用 <code>{release}</code>（如 24.10）、<code>{version}</code>（如 24.10.1）、<code>{arch}</code>（如 x86_64 / aarch64_generic）变量。</p>
+        <label for="cfName">软件源名称（字母/数字/下划线/连字符）</label>
+        <input id="cfName" pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,31}" placeholder="例如 my_feed" required />
+        <label for="cfUrl">软件源地址（HTTPS）</label>
+        <input id="cfUrl" type="url" placeholder="https://example.com/packages-{release}/{arch}/feed" required />
+        <label for="cfOs">适用系统</label>
+        <select id="cfOs">
+          <option value="">OpenWrt 与 ImmortalWrt 通用</option>
+          <option value="openwrt">仅 OpenWrt</option>
+          <option value="immortalwrt">仅 ImmortalWrt</option>
+        </select>
+        <label for="cfKey">公钥地址（可选，HTTPS）</label>
+        <input id="cfKey" type="url" placeholder="留空则在允许未签名源时自动跳过签名检查" />
+        <p role="alert" id="cfErr"></p>
+        <button type="submit" class="primary block">保存并添加</button>
+      </form>`,
+    );
+    $("cfName").focus();
+    $("addFeedForm").onsubmit = async (e) => {
+      e.preventDefault();
+      const entry = {
+        name: $("cfName").value.trim(),
+        url: $("cfUrl").value.trim(),
+        os: $("cfOs").value,
+        key_url: $("cfKey").value.trim(),
+        enabled: true,
+      };
+      try {
+        await saveFeedsNow([...customFeeds, entry]);
+        close();
+        toast("已添加第三方软件源：" + entry.name);
+      } catch (err) {
+        text("cfErr", err.message);
+      }
+    };
+  };
+  $("customFeedsList").onclick = async (e) => {
+    const toggleIdx = e.target.closest("[data-feed-toggle]")?.dataset.feedToggle;
+    if (toggleIdx != null) {
+      const next = customFeeds.map((f, i) =>
+        i === Number(toggleIdx) ? { ...f, enabled: !f.enabled } : f,
+      );
+      try {
+        await saveFeedsNow(next);
+        toast("软件源状态已更新");
+      } catch (err) {
+        toast(err.message);
+      }
+      return;
+    }
+    const delIdx = e.target.closest("[data-feed-del]")?.dataset.feedDel;
+    if (delIdx != null) {
+      const next = customFeeds.filter((_, i) => i !== Number(delIdx));
+      try {
+        await saveFeedsNow(next);
+        toast("已删除软件源");
+      } catch (err) {
+        toast(err.message);
+      }
+    }
+  };
+  $("allowUnsignedFeeds").onchange = async () => {
+    try {
+      await saveFeedsNow(customFeeds, $("allowUnsignedFeeds").checked);
+      toast("已更新签名策略");
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+
+  async function loadLocalPackages() {
+    if (!session || session.preview) return;
+    try {
+      const res = await api("packages");
+      localPkgs = Array.isArray(res.packages) ? res.packages : [];
+      renderLocalPackages();
+    } catch {}
+  }
+  function renderLocalPackages() {
+    const el = $("localPkgList");
+    if (!el) return;
+    el.innerHTML =
+      localPkgs
+        .map(
+          (p) => `<div class="feed-row">
+        <div class="copy"><b>${esc(p.pkg || p.name)} <span class="tag">${esc(p.format)}</span>${p.version ? ` <span class="dim">${esc(p.version)}</span>` : ""}</b>
+        <small>${esc(p.name)} · ${bytes(p.size)}${p.arch ? " · " + esc(p.arch) : ""}</small></div>
+        <button type="button" class="plain" data-pkg-del="${esc(p.name)}" aria-label="删除插件包">${icon("trash")}</button></div>`,
+        )
+        .join("") || '<div class="dim" style="margin-top:8px">暂未上传本地 .ipk / .apk 插件包。</div>';
+  }
+  $("uploadPkgBtn").onclick = () => $("uploadPkgFile").click();
+  $("uploadPkgFile").onchange = async (e) => {
+    const fileList = [...(e.target.files || [])];
+    e.target.value = "";
+    if (!fileList.length) return;
+    $("uploadPkgBtn").disabled = true;
+    let ok = 0;
+    try {
+      for (const file of fileList) {
+        const resp = await fetch("./api/packages/upload", {
+          method: "POST",
+          cache: "no-store",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "X-WUI-CSRF": session?.csrf || "",
+            "X-WUI-Filename": encodeURIComponent(file.name),
+          },
+          body: file,
+        });
+        const data = await resp.json().catch(() => ({ error: "上传响应异常" }));
+        if (!resp.ok || data.error) throw Error(file.name + "：" + (data.error || "上传失败"));
+        ok++;
+      }
+      await loadLocalPackages();
+      onFeedsUpdated?.();
+      toast(`已上传 ${ok} 个插件包，可在「定制固件 → 第三方/本地」中勾选`);
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      $("uploadPkgBtn").disabled = false;
+    }
+  };
+  $("fetchPkgForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const url = $("fetchPkgUrl").value.trim();
+    if (!url) return;
+    $("fetchPkgBtn").disabled = true;
+    try {
+      const meta = await api("packages/fetch", { url });
+      $("fetchPkgUrl").value = "";
+      await loadLocalPackages();
+      onFeedsUpdated?.();
+      toast(`已拉取插件包：${meta.pkg || meta.name}`);
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      $("fetchPkgBtn").disabled = false;
+    }
+  };
+  $("localPkgList").onclick = async (e) => {
+    const name = e.target.closest("[data-pkg-del]")?.dataset.pkgDel;
+    if (!name) return;
+    if (!confirm("删除本地插件包 " + name + "？")) return;
+    try {
+      await api("packages/delete", { name });
+      await loadLocalPackages();
+      onFeedsUpdated?.();
+      toast("已删除本地插件包");
+    } catch (err) {
+      toast(err.message);
+    }
+  };
   async function loadDiagnostics() {
     if (!session) return;
     try {
@@ -249,6 +506,7 @@ export function initPanel({
       } else if (!current) {
         refresh();
         loadServerSettings();
+        loadLocalPackages();
       }
     } catch (err) {
       if (!current) {
@@ -657,6 +915,18 @@ export function initPanel({
     isLocal: () => mode === "local",
     useCatalogProxy: () => !!serverSettings.catalog_proxy,
     canCatalogProxy: () => !!session && !session.preview,
+    async fetchThirdParty(osname, ver, arch, force = false) {
+      if (!session || session.preview || !arch) return null;
+      return api(
+        "feed-packages?os=" +
+          encodeURIComponent(osname) +
+          "&version=" +
+          encodeURIComponent(ver) +
+          "&arch=" +
+          encodeURIComponent(arch) +
+          (force ? "&refresh=1" : ""),
+      );
+    },
     count: () => local.length,
     visit(id) {
       view = id;
@@ -664,6 +934,7 @@ export function initPanel({
       if (id === "settings") {
         identify();
         loadServerSettings();
+        loadLocalPackages();
         loadDiagnostics();
         return;
       }

@@ -11,7 +11,9 @@ import {
   validPkg,
   PROTECTED_PACKAGES,
   detectConflicts,
-  imagePurpose,
+  detectProxyHints,
+  imageGuide,
+  firmwareSelectionTips,
   validateExtraFile,
   buildRequest,
   privateScript,
@@ -145,6 +147,7 @@ let os = "openwrt",
   seq = 0,
   selected = new Set(),
   available = new Set(),
+  thirdParty = new Map(),
   category = "推荐",
   limit = 12,
   loading = false,
@@ -155,6 +158,7 @@ const kinds = [
   "全部",
   "LuCI",
   "网络代理",
+  "第三方/本地",
   "内网穿透",
   "存储与容器",
   "主题汉化",
@@ -179,11 +183,17 @@ const picks = {
   "luci-app-watchcat": ["网络断线看门狗", "shield", "推荐"],
   "luci-app-opkg": ["软件包管理界面", "box", "推荐"],
   "dnsmasq-full": ["完整版 Dnsmasq（支持 ipset/nftset）", "network", "网络代理"],
-  "luci-app-homeproxy": ["HomeProxy 代理", "shield", "网络代理"],
   "luci-app-passwall": ["PassWall 代理", "shield", "网络代理"],
+  "luci-app-passwall2": ["PassWall2 代理", "shield", "网络代理"],
   "luci-app-openclash": ["OpenClash 代理", "shield", "网络代理"],
+  "luci-app-nikki": ["Nikki (Mihomo) 代理", "shield", "网络代理"],
+  "luci-app-homeproxy": ["HomeProxy 代理", "shield", "网络代理"],
   "luci-app-adguardhome": ["AdGuardHome 去广告", "shield", "网络代理"],
   "sing-box": ["sing-box 代理核心", "zap", "网络代理"],
+  "xray-core": ["Xray 代理核心", "zap", "网络代理"],
+  mihomo: ["Mihomo (Clash Meta) 核心", "zap", "网络代理"],
+  "chinadns-ng": ["ChinaDNS-NG 分流", "zap", "网络代理"],
+  "v2ray-geodata": ["GeoIP / GeoSite 规则库", "globe", "网络代理"],
   "kmod-nft-tproxy": ["nftables 透明代理模块", "cpu", "网络代理"],
   "kmod-tun": ["TUN 虚拟网卡驱动", "cpu", "网络代理"],
   "luci-app-frpc": ["FRP 内网穿透客户端", "network", "内网穿透"],
@@ -270,6 +280,7 @@ function reset() {
   panel?.syncMode();
   selected = new Set();
   available = new Set();
+  thirdParty = new Map();
   extraFiles = [];
   loading = false;
   partial = false;
@@ -507,6 +518,8 @@ async function choose(d, refresh = false) {
       }),
     );
     if (n !== seq) return;
+    await syncThirdPartyPackages(refresh, n);
+    if (n !== seq) return;
     loading = false;
     partial = !results.length || results.some((r) => r.status === "rejected");
     renderPackages();
@@ -514,6 +527,27 @@ async function choose(d, refresh = false) {
     if (n === seq) error(err);
   }
 }
+async function syncThirdPartyPackages(refresh = false, expectedSeq = seq) {
+  if (!device || !panel?.fetchThirdParty) return;
+  try {
+    const res = await panel.fetchThirdParty(os, version, device.arch, refresh);
+    if (expectedSeq !== seq || !res) return;
+    thirdParty = new Map();
+    for (const [pkg, meta] of Object.entries(res.packages || {})) {
+      if (!validPkg(pkg)) continue;
+      thirdParty.set(pkg, meta);
+      if (!device.base.includes(pkg)) available.add(pkg);
+    }
+    renderPackages();
+  } catch {}
+}
+click("openFeeds", () => {
+  page("settings");
+  setTimeout(
+    () => $("thirdPartyCard")?.scrollIntoView({ behavior: "smooth", block: "start" }),
+    60,
+  );
+});
 function syncOptions() {
   if (!device) return;
   const local = panel?.isLocal();
@@ -668,21 +702,35 @@ $("quickUci").onclick = (e) => {
 function renderConflicts() {
   const bar = $("conflictBar");
   const conflicts = device ? detectConflicts(selected, device.base) : [];
-  if (!conflicts.length) {
+  const proxyHints = device ? detectProxyHints(selected, device.base, available) : [];
+  if (!conflicts.length && !proxyHints.length) {
     bar.hidden = true;
     bar.innerHTML = "";
     return;
   }
-  const desc = conflicts
-    .map((c) => `${c.selected} 与默认包 ${c.conflict} 冲突`)
-    .join("；");
+  if (conflicts.length) {
+    const desc = conflicts
+      .map((c) => `${c.selected} 与默认包 ${c.conflict} 冲突`)
+      .join("；");
+    bar.hidden = false;
+    bar.innerHTML = `<span>检测到软件包冲突：${esc(desc)}</span>
+      <button type="button" class="outline" id="fixConflicts">一键排除冲突默认包</button>`;
+    click("fixConflicts", () => {
+      for (const c of conflicts) selected.add("-" + c.conflict);
+      updatePkgs();
+      toast("已自动排除冲突默认包");
+    });
+    return;
+  }
+  const hint = proxyHints[0];
   bar.hidden = false;
-  bar.innerHTML = `<span>检测到软件包冲突：${esc(desc)}</span>
-    <button type="button" class="outline" id="fixConflicts">一键排除冲突默认包</button>`;
-  click("fixConflicts", () => {
-    for (const c of conflicts) selected.add("-" + c.conflict);
+  bar.innerHTML = `<span>已选择代理插件（${esc(hint.apps.join(" / "))}），通常需要替换默认 <code>dnsmasq</code> 为 <code>dnsmasq-full</code></span>
+    <button type="button" class="outline" id="fixProxyDns">一键替换为 dnsmasq-full</button>`;
+  click("fixProxyDns", () => {
+    selected.add("-dnsmasq");
+    selected.add("dnsmasq-full");
     updatePkgs();
-    toast("已自动排除冲突默认包");
+    toast("已排除 dnsmasq 并选装 dnsmasq-full");
   });
 }
 
@@ -710,13 +758,15 @@ function renderPackages() {
   $("categories").innerHTML = kinds
     .map(
       (k) =>
-        `<button data-kind="${k}" aria-pressed="${category === k}">${k}${k === "已选" ? ` (${selected.size})` : ""}</button>`,
+        `<button data-kind="${k}" aria-pressed="${category === k}">${k}${k === "已选" ? ` (${selected.size})` : k === "第三方/本地" && thirdParty.size ? ` (${thirdParty.size})` : ""}</button>`,
     )
     .join("");
   const q = $("packageQuery").value.toLowerCase().trim();
   let names;
   if (category === "已选") {
     names = [...selected];
+  } else if (category === "第三方/本地") {
+    names = [...thirdParty.keys()].sort();
   } else if (category === "推荐") {
     names = [...featuredPicks].filter((p) => available.has(p));
   } else if (["网络代理", "内网穿透", "存储与容器", "主题汉化"].includes(category)) {
@@ -730,31 +780,48 @@ function renderPackages() {
     (p) =>
       (category !== "驱动" || p.startsWith("kmod-")) &&
       (category !== "LuCI" || p === "luci" || p.startsWith("luci-")) &&
-      (p + " " + (picks[p]?.[0] || "")).toLowerCase().includes(q),
+      (p + " " + (picks[p]?.[0] || "") + " " + (thirdParty.get(p)?.source || ""))
+        .toLowerCase()
+        .includes(q),
   );
   $("packageList").innerHTML =
     names
       .slice(0, limit)
       .map((p) => {
         const rem = p.startsWith("-");
+        const tp = thirdParty.get(p);
         const [name, symbol] = rem
           ? ["排除默认包 · " + p.slice(1), "close"]
           : picks[p] || [p, p.startsWith("kmod-") ? "cpu" : "box"];
-        return `<button class="pkg" data-pkg="${esc(p)}" aria-pressed="${selected.has(p)}"><span class="symbol">${icon(symbol)}</span><span class="copy"><b>${esc(name)}</b><small>${esc(rem ? p : name === p ? (available.has(p) ? "官方索引" : "手动选装") : p)}</small></span><span class="tick">${icon("check")}</span></button>`;
+        const sub = rem
+          ? p
+          : tp
+            ? (name === p ? tp.source : p + " · " + tp.source)
+            : name === p
+              ? available.has(p)
+                ? "官方索引"
+                : "手动选装"
+              : p;
+        return `<button class="pkg" data-pkg="${esc(p)}" aria-pressed="${selected.has(p)}"><span class="symbol">${icon(symbol)}</span><span class="copy"><b>${esc(name)}</b><small>${esc(sub)}</small></span><span class="tick">${icon("check")}</span></button>`;
       })
       .join("") ||
-    empty(
-      !device
-        ? "请选择设备以加载软件包"
-        : loading
-          ? "正在同步官方软件包索引…"
-          : "没有匹配的软件包",
-    );
+    (category === "第三方/本地" && device && !loading
+      ? `<div class="empty">当前尚未加载到第三方源或本地上传插件（如 PassWall / PassWall2 / OpenClash）。<br/><button type="button" class="outline" id="gotoThirdParty" style="margin-top:12px">前往「用户与设置」添加第三方源或上传 .ipk/.apk</button></div>`
+      : empty(
+          !device
+            ? "请选择设备以加载软件包"
+            : loading
+              ? "正在同步官方软件包索引…"
+              : "没有匹配的软件包",
+        ));
+  if ($("gotoThirdParty")) {
+    click("gotoThirdParty", () => $("openFeeds").click());
+  }
   $("more").hidden = names.length <= limit;
   text(
     "packageHint",
     device
-      ? `${available.size.toLocaleString("en")} 个可选包${loading ? " · 同步中…" : partial ? " · 部分索引不可用，可手动添加" : " · 来自官方索引"}`
+      ? `${available.size.toLocaleString("en")} 个可选包${thirdParty.size ? `（含 ${thirdParty.size} 个第三方/本地包）` : ""}${loading ? " · 同步中…" : partial ? " · 部分索引不可用，可手动添加" : " · 来自官方索引"}`
       : "",
   );
 }
@@ -1039,20 +1106,29 @@ function openPresetsModal() {
 click("managePresets", openPresetsModal);
 
 function downloadList(title, items, custom) {
+  const sorted = [...(items || [])]
+    .map((item) => ({ item, guide: imageGuide(item) }))
+    .sort((a, b) => a.guide.rank - b.guide.rank);
+  const tips = firmwareSelectionTips(items);
+  const guideHtml = tips.length
+    ? `<div class="guide-box"><b>不知道选哪个固件？按场景直接选：</b><ul>${tips
+        .map((t) => `<li>${esc(t)}</li>`)
+        .join("")}</ul></div>`
+    : "";
   modal(
     title,
     `<p>${custom ? "以下是本次构建返回的镜像。" : "官方预编译镜像，不含本页的选装包和定制设置。"}请核对硬件版本、启动方式及安装说明。</p>` +
-      (items
-        .map((i, index) => {
-          const purpose = i.purpose || imagePurpose(i.name, i.type);
-          return `<div class="file"><div><b>${esc(i.type)} · ${esc(i.filesystem || "默认")}${i.size ? ` · ${(i.size / 1048576).toFixed(1)} MB` : ""}${purpose ? `<span class="purpose">${esc(purpose)}</span>` : ""}</b><div class="dim">${esc(i.name)}</div>${i.sha256 ? `<button class="link" data-hash="${index}">${icon("copy")}复制 SHA-256</button><details><summary>查看校验值</summary><code>${i.sha256}</code></details>` : ""}</div><a class="outline" target="_blank" rel="noopener noreferrer" href="${esc(i.url)}">${icon("download")}下载</a></div>`;
+      guideHtml +
+      (sorted
+        .map(({ item: i, guide }, index) => {
+          return `<div class="file"><div><b>${esc(i.type)} · ${esc(i.filesystem || "默认")}${i.size ? ` · ${(i.size / 1048576).toFixed(1)} MB` : ""}<span class="purpose${guide.recommended ? " rec" : ""}">${esc(guide.badge)}</span></b><div class="file-guide">${esc(guide.detail)}</div><div class="dim">${esc(i.name)}</div>${i.sha256 ? `<button class="link" data-hash="${index}">${icon("copy")}复制 SHA-256</button><details><summary>查看校验值</summary><code>${i.sha256}</code></details>` : ""}</div><a class="outline" target="_blank" rel="noopener noreferrer" href="${esc(i.url)}">${icon("download")}下载</a></div>`;
         })
         .join("") || empty("没有可用的下载文件")),
   );
   all("[data-hash]").forEach(
     (b) =>
       (b.onclick = async () => {
-        const hash = items[b.dataset.hash].sha256;
+        const hash = sorted[b.dataset.hash].item.sha256;
         try {
           await navigator.clipboard.writeText(hash);
           b.textContent = "已复制";
@@ -1375,6 +1451,7 @@ if (document.querySelector('meta[name="w-ui-session"]'))
     restoreOfficial,
     downloadList,
     renderJobs,
+    onFeedsUpdated: () => syncThirdPartyPackages(true),
   });
 renderJobs();
 jobs

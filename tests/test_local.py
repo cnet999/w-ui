@@ -313,6 +313,101 @@ class Local(unittest.TestCase):
         self.assertIn("tools", diag)
         self.assertIn("dirs", diag)
 
+    def test_v140_custom_feeds_and_local_packages(self):
+        # Template validation, expansion & SSRF blocking
+        with self.assertRaises(ValueError):
+            ib.validate_feed_template("https://127.0.0.1/feed")
+        with self.assertRaises(ValueError):
+            ib.validate_feed_template("http://example.com/feed")
+        tpl = "https://example.com/packages-{release}/{arch}/passwall_luci"
+        self.assertEqual(
+            ib.expand_feed_url(tpl, "24.10.1", "aarch64_generic"),
+            "https://example.com/packages-24.10/aarch64_generic/passwall_luci",
+        )
+        parsed = ib.parse_opkg_packages_text(
+            "Package: luci-app-passwall\nVersion: 25.1-1\n\nPackage: luci-app-passwall2\nVersion: 25.2-1\n"
+        )
+        self.assertEqual(parsed["luci-app-passwall"], "25.1-1")
+        self.assertEqual(parsed["luci-app-passwall2"], "25.2-1")
+
+        # Build a valid mock .ipk with control.tar.gz inside tar.gz
+        ctrl_buf = io.BytesIO()
+        with tarfile.open(fileobj=ctrl_buf, mode="w:gz") as ct:
+            ctrl_bytes = b"Package: luci-app-openclash\nVersion: 0.46.0\nArchitecture: all\n"
+            ti = tarfile.TarInfo("./control")
+            ti.size = len(ctrl_bytes)
+            ct.addfile(ti, io.BytesIO(ctrl_bytes))
+        ipk_buf = io.BytesIO()
+        with tarfile.open(fileobj=ipk_buf, mode="w:gz") as outer:
+            cb = ctrl_buf.getvalue()
+            ti = tarfile.TarInfo("./control.tar.gz")
+            ti.size = len(cb)
+            outer.addfile(ti, io.BytesIO(cb))
+        ipk_bytes = ipk_buf.getvalue()
+
+        b = self.builder
+        meta = b.save_package_stream(
+            "luci-app-openclash_0.46.0_all.ipk", len(ipk_bytes), io.BytesIO(ipk_bytes)
+        )
+        self.assertEqual(meta["pkg"], "luci-app-openclash")
+        self.assertEqual(meta["version"], "0.46.0")
+        self.assertEqual(meta["format"], "ipk")
+        self.assertEqual(len(b.list_packages()["packages"]), 1)
+
+        # Save custom feed setting & apply to opkg staging dir
+        cfg = b.save_settings(
+            {
+                "custom_feeds": [
+                    {"name": "passwall_luci", "url": tpl, "os": "", "enabled": True}
+                ],
+                "allow_unsigned_feeds": True,
+            }
+        )
+        opkg_src = self.root / "opkg_src"
+        opkg_src.mkdir()
+        (opkg_src / "repositories.conf").write_text(
+            "src/gz base https://downloads.openwrt.org/releases/24.10.1/packages/x86_64/base\noption check_signature\n",
+            encoding="utf8",
+        )
+        ib._apply_custom_feeds_and_local_pkgs(
+            opkg_src,
+            {**REQ, "version": "24.10.1"},
+            "x86_64",
+            cfg,
+            b.packages_dir,
+            ib.quiet,
+        )
+        conf_text = (opkg_src / "repositories.conf").read_text(encoding="utf8")
+        self.assertIn("src/gz passwall_luci https://example.com/packages-24.10/x86_64/passwall_luci", conf_text)
+        self.assertIn("# option check_signature", conf_text)
+        self.assertTrue((opkg_src / "packages/luci-app-openclash_0.46.0_all.ipk").is_file())
+
+        # Apply to apk staging dir (25.12+)
+        apk_src = self.root / "apk_src"
+        apk_src.mkdir()
+        (apk_src / "repositories").write_text(
+            "https://downloads.openwrt.org/releases/25.12.7/packages/x86_64/base/packages.adb\n",
+            encoding="utf8",
+        )
+        (apk_src / "Makefile").write_text("APK := staging_dir/host/bin/apk\n", encoding="utf8")
+        ib._apply_custom_feeds_and_local_pkgs(
+            apk_src,
+            {**REQ, "version": "25.12.7"},
+            "x86_64",
+            cfg,
+            b.packages_dir,
+            ib.quiet,
+        )
+        self.assertIn(
+            "https://example.com/packages-25.12/x86_64/passwall_luci/packages.adb",
+            (apk_src / "repositories").read_text(encoding="utf8"),
+        )
+        self.assertIn("--allow-untrusted", (apk_src / "Makefile").read_text(encoding="utf8"))
+
+        # Delete local package
+        b.delete_package("luci-app-openclash_0.46.0_all.ipk")
+        self.assertEqual(b.list_packages()["packages"], [])
+
 
 class Accounts(unittest.TestCase):
     def setUp(self):

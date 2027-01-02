@@ -1,6 +1,7 @@
 """Build a single job with verified upstream ImageBuilder files. No shell input from the web."""
 
 import concurrent.futures
+import gzip
 import hashlib
 import http.client
 import io
@@ -14,6 +15,7 @@ import signal
 import socket
 import ssl
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
@@ -35,6 +37,8 @@ ALLOWED = {
     "ip": r"[0-9.]{0,15}",
 }
 FILENAME = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.,+-]{0,239}")
+PKG_FILE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+~-]{0,200}\.(?:ipk|apk)")
+FEED_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
 PROTECTED_PACKAGES = frozenset(
     {
         "busybox",
@@ -136,6 +140,240 @@ def validate_url(url, *, allow_http=False, allow_socks=False):
     if parsed.scheme.lower() not in schemes or not parsed.hostname:
         raise ValueError("仅支持有效的 HTTPS 地址" if not allow_http else "代理或地址协议不受支持")
     return url.rstrip("/")
+
+
+def release_branch(version):
+    m = re.match(r"^(\d{2}\.\d{2})", str(version or ""))
+    return m[1] if m else "SNAPSHOT"
+
+
+def validate_feed_template(url):
+    if not isinstance(url, str):
+        raise TypeError("软件源地址格式无效")
+    url = url.strip().rstrip("/")
+    if not url or len(url) > 512 or any(c in url for c in "\r\n\x00 \t'\"`$;|&<>\\"):
+        raise ValueError("软件源地址包含非法字符或过长")
+    # Check template validity by substituting sample values.
+    sample = (
+        url.replace("{release}", "24.10")
+        .replace("{version}", "24.10.1")
+        .replace("{arch}", "x86_64")
+    )
+    if "{" in sample or "}" in sample:
+        raise ValueError("软件源地址仅支持 {release}、{version}、{arch} 模板变量")
+    parsed = urllib.parse.urlsplit(sample)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError("自定义软件源仅支持 HTTPS 地址")
+    host = parsed.hostname.lower()
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".localhost"):
+        raise ValueError("软件源地址不能指向本机回环地址")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+            raise ValueError("软件源地址不能指向回环或链路本地地址")
+    except ValueError as exc:
+        if "软件源" in str(exc):
+            raise
+    return url
+
+
+def expand_feed_url(template, version, arch):
+    resolved = (
+        template.replace("{release}", release_branch(version))
+        .replace("{version}", version)
+        .replace("{arch}", arch)
+    )
+    return validate_url(resolved)
+
+
+def _parse_control_fields(raw_text):
+    fields = {}
+    for line in raw_text.splitlines():
+        if ":" in line and not line.startswith((" ", "\t")):
+            k, _, v = line.partition(":")
+            fields[k.strip().lower()] = v.strip()
+    return fields
+
+
+def _extract_ipk_control(path):
+    raw = path.read_bytes()
+    # Standard OpenWrt .ipk is either a gzipped tar archive or an ar archive containing control.tar.gz.
+    def read_control_tar(tar_bytes):
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:*") as ct:
+            for member in ct.getmembers():
+                if member.name.lstrip("./") == "control" and member.isfile():
+                    f = ct.extractfile(member)
+                    if f:
+                        return _parse_control_fields(f.read(65536).decode("utf8", "replace"))
+        return {}
+
+    try:
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as outer:
+            for member in outer.getmembers():
+                if member.name.lstrip("./").startswith("control.tar") and member.isfile():
+                    f = outer.extractfile(member)
+                    if f:
+                        return read_control_tar(f.read(2 * MIB))
+    except (tarfile.TarError, OSError):
+        pass
+    if raw.startswith(b"!<arch>\n"):
+        pos = 8
+        while pos + 60 <= len(raw):
+            hdr = raw[pos : pos + 60]
+            name = hdr[:16].decode("ascii", "ignore").strip().rstrip("/")
+            size_str = hdr[48:58].decode("ascii", "ignore").strip()
+            if not size_str.isdigit():
+                break
+            size = int(size_str)
+            body = raw[pos + 60 : pos + 60 + size]
+            if name.startswith("control.tar"):
+                try:
+                    return read_control_tar(body)
+                except (tarfile.TarError, OSError):
+                    break
+            pos += 60 + size + (size % 2)
+    return {}
+
+
+def _extract_apk_pkginfo(path):
+    try:
+        with tarfile.open(path, mode="r:*") as tf:
+            for member in tf.getmembers():
+                if member.name.lstrip("./") == ".PKGINFO" and member.isfile():
+                    f = tf.extractfile(member)
+                    if f:
+                        info = {}
+                        for line in f.read(65536).decode("utf8", "replace").splitlines():
+                            if "=" in line and not line.startswith("#"):
+                                k, _, v = line.partition("=")
+                                info[k.strip().lower()] = v.strip()
+                        return info
+    except (tarfile.TarError, OSError):
+        pass
+    return {}
+
+
+def parse_package_metadata(path):
+    name = path.name
+    fmt = "apk" if name.endswith(".apk") else "ipk"
+    pkg = ""
+    ver = ""
+    arch = ""
+    if fmt == "ipk":
+        fields = _extract_ipk_control(path)
+        pkg = fields.get("package", "")
+        ver = fields.get("version", "")
+        arch = fields.get("architecture", "")
+    else:
+        fields = _extract_apk_pkginfo(path)
+        pkg = fields.get("pkgname", "")
+        ver = fields.get("pkgver", "")
+        arch = fields.get("arch", "")
+    if not pkg:
+        stem = name[: -len(fmt) - 1]
+        if fmt == "ipk":
+            pkg = stem.split("_")[0]
+        else:
+            m = re.match(r"^([A-Za-z0-9_][A-Za-z0-9_.+-]*?)-\d", stem)
+            pkg = m[1] if m else stem
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.,+-]{0,127}", pkg):
+        pkg = ""
+    return {
+        "name": name,
+        "pkg": pkg,
+        "version": ver,
+        "arch": arch,
+        "format": fmt,
+        "size": path.stat().st_size,
+        "sha256": sha256(path),
+    }
+
+
+def parse_opkg_packages_text(text):
+    pkgs = {}
+    cur_pkg = ""
+    cur_ver = ""
+    for line in text.splitlines():
+        if not line.strip():
+            if cur_pkg:
+                pkgs[cur_pkg] = cur_ver
+                cur_pkg = cur_ver = ""
+            continue
+        if line.startswith("Package:"):
+            cur_pkg = line.split(":", 1)[1].strip()
+        elif line.startswith("Version:"):
+            cur_ver = line.split(":", 1)[1].strip()
+    if cur_pkg:
+        pkgs[cur_pkg] = cur_ver
+    return {
+        k: v
+        for k, v in pkgs.items()
+        if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.,+-]{0,127}", k)
+    }
+
+
+def fetch_feed_index(feed, version, arch, proxy=""):
+    base = expand_feed_url(feed["url"], version, arch)
+    handlers = [HTTPSOnly]
+    if proxy:
+        handlers.insert(0, urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    opener = urllib.request.build_opener(*handlers)
+
+    def get_bytes(url, limit=8 * MIB):
+        req = urllib.request.Request(url, headers={"User-Agent": "w-ui"})
+        with opener.open(req, timeout=15) as resp:
+            data = resp.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError("索引文件过大")
+            return data
+
+    root_url = base.removesuffix("/packages.adb")
+    # 1. Try JSON index (fastest, used by OpenWrt/ImmortalWrt and some third-party mirrors)
+    try:
+        doc = json.loads(get_bytes(root_url + "/index.json").decode("utf8"))
+        if isinstance(doc.get("packages"), dict):
+            pkgs = {
+                k: str(v)
+                for k, v in doc["packages"].items()
+                if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.,+-]{0,127}", str(k))
+            }
+            return {"packages": pkgs, "format": "json", "url": root_url, "error": ""}
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    # 2. Try opkg Packages.gz
+    try:
+        raw = gzip.decompress(get_bytes(root_url + "/Packages.gz")).decode("utf8", "replace")
+        pkgs = parse_opkg_packages_text(raw)
+        if pkgs:
+            return {"packages": pkgs, "format": "opkg", "url": root_url, "error": ""}
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    # 3. Try plain opkg Packages
+    try:
+        raw = get_bytes(root_url + "/Packages").decode("utf8", "replace")
+        pkgs = parse_opkg_packages_text(raw)
+        if pkgs:
+            return {"packages": pkgs, "format": "opkg", "url": root_url, "error": ""}
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    # 4. Try apk packages.adb (OpenWrt 25.12+)
+    adb_url = base if base.endswith("/packages.adb") else root_url + "/packages.adb"
+    try:
+        raw = get_bytes(adb_url, limit=12 * MIB)
+        if raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+        # Extract recognizable luci/proxy/package identifiers cleanly from ADB strings if present.
+        found = {}
+        for m in re.finditer(
+            rb"\x00((?:luci-(?:app|i18n|theme|proto)-[a-z0-9][a-z0-9._+-]{1,80}|(?:sing-box|xray-core|mihomo|chinadns-ng|dnsmasq-full|nikki|v2ray-geodata|geoview|hysteria|tuic-client|shadowsocks[a-z0-9-]*|trojan[a-z0-9-]*|mosdns|adguardhome)))\x00",
+            raw,
+        ):
+            name = m[1].decode("ascii", "ignore")
+            if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.,+-]{0,127}", name):
+                found[name] = "apk"
+        return {"packages": found, "format": "apk", "url": root_url, "error": ""}
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        return {"packages": {}, "format": "", "url": root_url, "error": str(exc)}
 
 
 def validate(data):
@@ -845,6 +1083,7 @@ def prepare(req, folder, stage, report=quiet):
             "os": osname,
             "version": version,
             "target": target,
+            "arch": doc.get("arch_packages", ""),
             "profiles": {
                 name: [
                     img["name"] for img in profile.get("images", []) if "name" in img
@@ -1243,6 +1482,119 @@ def collect(req, out, official):
     return result
 
 
+def _detect_arch(src, meta_path):
+    if meta_path and meta_path.is_file():
+        try:
+            arch = read(meta_path).get("arch", "")
+            if arch:
+                return arch
+        except (OSError, ValueError):
+            pass
+    for name in ("repositories.conf", "repositories"):
+        repo_file = src / name
+        if repo_file.is_file():
+            m = re.search(r"/packages/([A-Za-z0-9_.-]+)/base\b", repo_file.read_text(encoding="utf8"))
+            if m:
+                return m[1]
+    return ""
+
+
+def _allow_unsigned_packages(src, is_apk, report):
+    if is_apk:
+        makefile = src / "Makefile"
+        if makefile.is_file():
+            text = makefile.read_text(encoding="utf8")
+            if "--allow-untrusted" not in text:
+                updated, count = re.subn(
+                    r"(?m)^(APK\s*[:?]?=\s*[^\n]+)$",
+                    r"\1 --allow-untrusted",
+                    text,
+                    count=1,
+                )
+                if count:
+                    makefile.write_text(updated, encoding="utf8")
+                    report("已为本次构建临时启用 apk --allow-untrusted（用于第三方源/本地包）")
+    else:
+        repo_conf = src / "repositories.conf"
+        if repo_conf.is_file():
+            text = repo_conf.read_text(encoding="utf8")
+            updated = re.sub(
+                r"(?m)^\s*option\s+check_signature\s*$",
+                "# option check_signature",
+                text,
+            )
+            if updated != text:
+                repo_conf.write_text(updated, encoding="utf8")
+                report("已为本次构建临时关闭 opkg 签名检查（用于第三方源/本地包）")
+
+
+def _apply_custom_feeds_and_local_pkgs(src, req, arch, cfg, local_pkgs_dir, report):
+    is_apk = (src / "repositories").is_file() and not (src / "repositories.conf").is_file()
+    feeds = [
+        f
+        for f in (cfg.get("custom_feeds") or [])
+        if f.get("enabled", True) and f.get("os", "") in ("", req["os"])
+    ]
+    allow_unsigned = bool(cfg.get("allow_unsigned_feeds", True))
+    used_untrusted = False
+    if feeds:
+        if not arch:
+            report("未能识别当前目标平台架构，跳过含 {arch} 的第三方软件源")
+        keys_dir = src / "keys"
+        repo_file = src / ("repositories" if is_apk else "repositories.conf")
+        lines_to_add = []
+        for feed in feeds:
+            if "{arch}" in feed["url"] and not arch:
+                continue
+            resolved = expand_feed_url(feed["url"], req["version"], arch)
+            if feed.get("key_url"):
+                try:
+                    key_bytes = fetch(feed["key_url"], 32 * 1024, report=report)
+                    keys_dir.mkdir(exist_ok=True)
+                    ext = ".pub" if feed["key_url"].endswith(".pub") else ".pem"
+                    (keys_dir / f"wui-{feed['name']}{ext}").write_bytes(key_bytes)
+                    report(f"已导入第三方源公钥 · {feed['name']}")
+                except Exception as exc:  # noqa: BLE001
+                    report(f"导入公钥 {feed['name']} 失败 · {exc}")
+                    used_untrusted = True
+            else:
+                used_untrusted = True
+            if is_apk:
+                entry = (
+                    resolved
+                    if resolved.endswith("/packages.adb")
+                    else resolved + "/packages.adb"
+                )
+            else:
+                entry = f"src/gz {feed['name']} {resolved}"
+            lines_to_add.append(entry)
+            report(f"已注入第三方软件源 · {feed['name']} → {entry}")
+        if lines_to_add and repo_file.is_file():
+            existing = repo_file.read_text(encoding="utf8").rstrip("\n")
+            repo_file.write_text(
+                existing + "\n" + "\n".join(lines_to_add) + "\n", encoding="utf8"
+            )
+    if local_pkgs_dir and Path(local_pkgs_dir).is_dir():
+        wanted_ext = ".apk" if is_apk else ".ipk"
+        pkg_dst = src / "packages"
+        pkg_dst.mkdir(exist_ok=True)
+        copied = []
+        for item in sorted(Path(local_pkgs_dir).iterdir()):
+            if (
+                item.is_file()
+                and not item.is_symlink()
+                and item.name.endswith(wanted_ext)
+                and PKG_FILE.fullmatch(item.name)
+            ):
+                shutil.copyfile(item, pkg_dst / item.name)
+                copied.append(item.name)
+        if copied:
+            used_untrusted = True
+            report(f"已加载 {len(copied)} 个本地插件包到 packages/ · {', '.join(copied[:8])}")
+    if used_untrusted and allow_unsigned:
+        _allow_unsigned_packages(src, is_apk, report)
+
+
 def build(
     req,
     folder,
@@ -1253,6 +1605,7 @@ def build(
     report=quiet,
     settings=None,
     cancel=None,
+    local_packages=None,
 ):
     req = validate(req)
     reason = environment()
@@ -1279,6 +1632,10 @@ def build(
             )
             out.mkdir()
             _apply_mirror(src, req["os"], report)
+            arch = _detect_arch(src, folder / "source.json")
+            _apply_custom_feeds_and_local_pkgs(
+                src, req, arch, cfg, local_packages, report
+            )
             # Keep dl outside the workspace. Never run 'make clean' against a shared dl.
             cache = folder / "dl"
             cache.mkdir(exist_ok=True)

@@ -13,7 +13,7 @@
     <aside class="rail">
       <div class="brand">
         <img src="./logo.svg" width="36" height="36" alt="" /><b>w-ui</b
-        ><small id="verTag">v1.3.0</small>
+        ><small id="verTag">v1.4.0</small>
       </div>
       <div class="rail-label">工作台</div>
       <nav>
@@ -149,7 +149,12 @@
               <article>
                 <div class="line">
                   <h2><i data-icon="box"></i>软件包</h2>
-                  <button class="link" id="base" disabled>管理默认包</button>
+                  <div class="preset-actions">
+                    <button class="link" id="openFeeds" hidden>
+                      第三方源/本地包
+                    </button>
+                    <button class="link" id="base" disabled>管理默认包</button>
+                  </div>
                 </div>
                 <div class="search">
                   <i data-icon="search"></i
@@ -516,6 +521,53 @@
                     </button>
                   </div>
                 </form>
+              </article>
+              <article id="thirdPartyCard">
+                <div class="line">
+                  <h2><i data-icon="box"></i>第三方软件源与本地插件包</h2>
+                  <span class="tag">仅本地构建</span>
+                </div>
+                <p>
+                  官方源不包含 PassWall、PassWall2、OpenClash、Nikki 等第三方插件。可在此添加第三方软件源（支持 <code>{release}</code> / <code>{arch}</code> 动态变量），或直接上传 <code>.ipk</code> / <code>.apk</code> 安装包打包进固件。第三方源由外部维护，请仅使用信任的来源。
+                </p>
+                <div class="tabs" id="feedPresets" style="margin-top:14px">
+                  <button type="button" data-feed-preset="passwall">+ PassWall 源（24.10/23.05 opkg）</button>
+                  <button type="button" data-feed-preset="passwall2">+ PassWall2 源（24.10/23.05 opkg）</button>
+                  <button type="button" data-feed-preset="nikki">+ Nikki 源（24.10 / 25.12）</button>
+                  <button type="button" id="addCustomFeed">+ 添加自定义源</button>
+                </div>
+                <div id="customFeedsList"></div>
+                <label class="toggle-row" for="allowUnsignedFeeds">
+                  <input type="checkbox" id="allowUnsignedFeeds" checked />
+                  <span>本地构建时允许安装未签名的第三方源与本地插件包（未提供公钥时自动生效）</span>
+                </label>
+                <hr class="sep" />
+                <div class="line">
+                  <h2><i data-icon="download"></i>本地插件包（.ipk / .apk，适配 OpenClash 等单包插件）</h2>
+                  <button type="button" id="uploadPkgBtn" class="outline">
+                    <i data-icon="plus"></i>上传本地包
+                  </button>
+                  <input
+                    type="file"
+                    id="uploadPkgFile"
+                    accept=".ipk,.apk"
+                    multiple
+                    hidden
+                  />
+                </div>
+                <p>
+                  24.10 及以前版本请上传 <code>.ipk</code>，25.12+ 版本请上传 <code>.apk</code>（例如从 OpenClash Releases 下载对应包后直接上传或粘贴链接由服务器拉取）。上传后会自动出现在「定制固件 → 第三方/本地」列表中。
+                </p>
+                <form id="fetchPkgForm" class="inline">
+                  <input
+                    id="fetchPkgUrl"
+                    type="url"
+                    placeholder="粘贴 .ipk / .apk 的 HTTPS 直链由服务器下载，如 OpenClash Release 链接"
+                    required
+                  />
+                  <button type="submit" id="fetchPkgBtn" class="outline">服务器拉取</button>
+                </form>
+                <div id="localPkgList"></div>
               </article>
             </div>
             <article id="diagCard">

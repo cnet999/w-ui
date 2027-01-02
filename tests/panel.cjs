@@ -131,8 +131,12 @@ const fs = require("node:fs");
         return route.fulfill({ json: { ok: true } });
       if (path === "/api/update-check")
         return route.fulfill({
-          json: { current: "1.3.0", latest: "v1.3.0", has_update: false, url: "https://github.com/cnet999/w-ui/releases" },
+          json: { current: "1.4.0", latest: "v1.4.0", has_update: false, url: "https://github.com/cnet999/w-ui/releases" },
         });
+      if (path === "/api/packages")
+        return route.fulfill({ json: { packages: [] } });
+      if (path === "/api/feed-packages")
+        return route.fulfill({ json: { feeds: [], packages: {}, local_files: [] } });
       if (path.startsWith("/api/log/")) {
         const current = jobs.find((j) => path.endsWith(j.id));
         return route.fulfill({

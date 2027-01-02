@@ -27,6 +27,9 @@ IPC_GROUP = "w-ui-ipc"
 JOB = re.compile(r"[0-9a-f]{32}")
 LOG_LIMIT = 64 * 1024
 IPC_SEMAPHORE = threading.BoundedSemaphore(32)
+MAX_PKG_SIZE = 64 * ib.MIB
+MAX_PKG_FILES = 64
+FEED_CACHE_TTL = 600
 DEFAULT_SETTINGS = {
     "mirror_openwrt": "",
     "mirror_immortalwrt": "",
@@ -36,6 +39,8 @@ DEFAULT_SETTINGS = {
     "webhook_url": "",
     "keep_jobs": 0,
     "keep_days": 0,
+    "custom_feeds": [],
+    "allow_unsigned_feeds": True,
 }
 
 
@@ -83,6 +88,38 @@ def validate_settings(data):
             if type(val) is not int or not 0 <= val <= upper:
                 raise ValueError(f"{key} 须为 0 至 {upper} 的整数")
             out[key] = val
+    if "allow_unsigned_feeds" in data:
+        out["allow_unsigned_feeds"] = bool(data["allow_unsigned_feeds"])
+    if "custom_feeds" in data:
+        raw_feeds = data["custom_feeds"]
+        if not isinstance(raw_feeds, list) or len(raw_feeds) > 16:
+            raise ValueError("自定义软件源最多支持 16 个")
+        cleaned = []
+        seen = set()
+        for entry in raw_feeds:
+            if not isinstance(entry, dict):
+                raise TypeError("软件源配置格式无效")
+            name = str(entry.get("name", "")).strip()
+            if not ib.FEED_NAME.fullmatch(name) or name in seen:
+                raise ValueError(f"软件源名称无效或重复：{name}")
+            url = ib.validate_feed_template(entry.get("url", ""))
+            os_filter = str(entry.get("os", "")).strip()
+            if os_filter not in ("", "openwrt", "immortalwrt"):
+                raise ValueError("软件源适用系统无效")
+            key_url = ""
+            if entry.get("key_url"):
+                key_url = ib.validate_feed_template(entry["key_url"])
+            seen.add(name)
+            cleaned.append(
+                {
+                    "name": name,
+                    "url": url,
+                    "os": os_filter,
+                    "key_url": key_url,
+                    "enabled": bool(entry.get("enabled", True)),
+                }
+            )
+        out["custom_feeds"] = cleaned
     return out
 
 
@@ -166,9 +203,11 @@ class Builder:
         self.files = root / "firmware"
         self.cache = root / "cache"
         self.work = root / "work"
+        self.packages_dir = root / "packages"
+        self.feed_cache = {}
         self.settings_path = root / "settings.json"
         self.settings = dict(DEFAULT_SETTINGS)
-        for folder in (self.records, self.files, self.cache, self.work):
+        for folder in (self.records, self.files, self.cache, self.work, self.packages_dir):
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.settings_path.is_file():
             try:
@@ -281,7 +320,153 @@ class Builder:
             validated = validate_settings(merged)
             ib.save(self.settings_path, validated)
             self.settings = validated
+            self.feed_cache.clear()
             return dict(self.settings)
+
+    def list_packages(self):
+        with self.lock:
+            items = []
+            for p in sorted(self.packages_dir.iterdir()):
+                if (
+                    p.is_file()
+                    and not p.is_symlink()
+                    and ib.PKG_FILE.fullmatch(p.name)
+                ):
+                    try:
+                        items.append(ib.parse_package_metadata(p))
+                    except OSError:
+                        pass
+            return {"packages": items}
+
+    def save_package_stream(self, name, size, stream):
+        if not isinstance(name, str) or not ib.PKG_FILE.fullmatch(name):
+            raise ValueError("仅支持有效的 .ipk 或 .apk 文件名")
+        if type(size) is not int or not 1 <= size <= MAX_PKG_SIZE:
+            raise ValueError("单个插件包大小须在 1 字节至 64 MiB 之间")
+        with self.lock:
+            existing = [
+                p
+                for p in self.packages_dir.iterdir()
+                if p.is_file() and ib.PKG_FILE.fullmatch(p.name)
+            ]
+            if len(existing) >= MAX_PKG_FILES and not (self.packages_dir / name).exists():
+                raise ValueError(f"本地插件包数量已达上限（{MAX_PKG_FILES} 个）")
+        ib.space(self.packages_dir, size)
+        tmp = self.packages_dir / (".upload-" + secrets.token_hex(8) + ".tmp")
+        remaining = size
+        try:
+            with tmp.open("wb") as out:
+                while remaining > 0:
+                    chunk = stream.read(min(256 * 1024, remaining))
+                    if not chunk:
+                        raise ValueError("上传数据不完整")
+                    out.write(chunk)
+                    remaining -= len(chunk)
+            with self.lock:
+                dst = self.packages_dir / name
+                tmp.replace(dst)
+                return ib.parse_package_metadata(dst)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def fetch_package_url(self, data):
+        url = ib.validate_feed_template(data.get("url", "") if isinstance(data, dict) else "")
+        parsed_name = urllib.parse.unquote(
+            urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1]
+        )
+        name = str(data.get("name", "") if isinstance(data, dict) else "").strip() or parsed_name
+        if not ib.PKG_FILE.fullmatch(name):
+            raise ValueError("链接末尾必须为有效的 .ipk 或 .apk 文件名")
+        with self.lock:
+            existing = [
+                p
+                for p in self.packages_dir.iterdir()
+                if p.is_file() and ib.PKG_FILE.fullmatch(p.name)
+            ]
+            if len(existing) >= MAX_PKG_FILES and not (self.packages_dir / name).exists():
+                raise ValueError(f"本地插件包数量已达上限（{MAX_PKG_FILES} 个）")
+        cfg = self.get_settings()
+        tmp = self.packages_dir / (".fetch-" + secrets.token_hex(8) + ".tmp")
+        try:
+            with ib.runtime_context(proxy=cfg.get("proxy", "")):
+                ib.fetch(url, MAX_PKG_SIZE, tmp)
+            with self.lock:
+                dst = self.packages_dir / name
+                tmp.replace(dst)
+                return ib.parse_package_metadata(dst)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def delete_package(self, name):
+        if not isinstance(name, str) or not ib.PKG_FILE.fullmatch(name):
+            raise ValueError("插件包名称无效")
+        with self.lock:
+            target = self.packages_dir / name
+            if not target.is_file() or target.is_symlink():
+                raise ValueError("插件包不存在")
+            target.unlink()
+            return {"ok": True}
+
+    def feed_packages(self, data):
+        osname = str(data.get("os", "")).strip()
+        version = str(data.get("version", "")).strip()
+        arch = str(data.get("arch", "")).strip()
+        refresh = bool(data.get("refresh", False))
+        if osname not in ("openwrt", "immortalwrt") or not version or not arch:
+            raise ValueError("缺少系统、版本或架构参数")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", arch):
+            raise ValueError("架构名称无效")
+        cfg = self.get_settings()
+        proxy = cfg.get("proxy", "")
+        feeds = [
+            f
+            for f in (cfg.get("custom_feeds") or [])
+            if f.get("enabled", True) and f.get("os", "") in ("", osname)
+        ]
+        feed_reports = []
+        merged = {}
+        ts_now = time.monotonic()
+        for feed in feeds:
+            cache_k = (feed["name"], feed["url"], version, arch, proxy)
+            cached = None if refresh else self.feed_cache.get(cache_k)
+            if cached and ts_now - cached[0] < FEED_CACHE_TTL:
+                res = cached[1]
+            else:
+                res = ib.fetch_feed_index(feed, version, arch, proxy=proxy)
+                self.feed_cache[cache_k] = (ts_now, res)
+            feed_reports.append(
+                {
+                    "name": feed["name"],
+                    "url": res["url"],
+                    "format": res["format"],
+                    "count": len(res["packages"]),
+                    "error": res["error"],
+                }
+            )
+            for pkg, ver in res["packages"].items():
+                merged.setdefault(
+                    pkg,
+                    {
+                        "source": "第三方源 · " + feed["name"],
+                        "version": ver,
+                        "kind": "feed",
+                    },
+                )
+        local_list = self.list_packages()["packages"]
+        for item in local_list:
+            if item["pkg"]:
+                merged[item["pkg"]] = {
+                    "source": f"本地上传 ({item['format']}) · {item['name']}",
+                    "version": item["version"],
+                    "kind": "local",
+                    "format": item["format"],
+                    "file": item["name"],
+                }
+        return {
+            "feeds": feed_reports,
+            "packages": merged,
+            "local_files": local_list,
+        }
 
     def cancel(self, ident):
         with self.lock:
@@ -412,10 +597,21 @@ class Builder:
         try:
             cfg = self.get_settings()
             build_kwargs = {}
-            if any(cfg.get(k) for k in ("mirror_openwrt", "mirror_immortalwrt", "proxy", "verify_gpg")):
+            if any(
+                cfg.get(k)
+                for k in (
+                    "mirror_openwrt",
+                    "mirror_immortalwrt",
+                    "proxy",
+                    "verify_gpg",
+                    "custom_feeds",
+                )
+            ):
                 build_kwargs["settings"] = cfg
             if cancel_event is not None:
                 build_kwargs["cancel"] = cancel_event
+            if any(self.packages_dir.iterdir()):
+                build_kwargs["local_packages"] = self.packages_dir
             images = ib.build(
                 item["request"],
                 self.cache / item["key"],
@@ -612,6 +808,14 @@ class Builder:
             return self.test_webhook(data)
         if action == "system":
             return ib.diagnostics(self.work)
+        if action == "list_packages":
+            return self.list_packages()
+        if action == "fetch_package":
+            return self.fetch_package_url(data)
+        if action == "delete_package":
+            return self.delete_package(data.get("name"))
+        if action == "feed_packages":
+            return self.feed_packages(data)
         raise ValueError("未知操作")
 
 
@@ -632,6 +836,13 @@ class Request(socketserver.StreamRequestHandler):
         try:
             query = json.loads(self.rfile.readline(400 * 1024))
             action, data = query["action"], query["data"]
+            if action == "upload_pkg":
+                self.connection.settimeout(300)
+                meta = self.server.builder.save_package_stream(
+                    data.get("name"), data.get("size"), self.rfile
+                )
+                self.send(meta)
+                return
             if action == "download":
                 image, stream = self.server.builder.download(data["id"], data["index"])
                 with stream:

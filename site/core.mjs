@@ -213,15 +213,154 @@ export function detectConflicts(selected, base) {
   }
   return out;
 }
+export const PROXY_DNSMASQ_APPS = new Set([
+  "luci-app-passwall",
+  "luci-app-passwall2",
+  "luci-app-openclash",
+  "luci-app-nikki",
+]);
+export function detectProxyHints(selected, base, available) {
+  const sel = new Set(selected);
+  const baseSet = new Set(base || []);
+  const avail = new Set(available || []);
+  if (!baseSet.has("dnsmasq") || sel.has("-dnsmasq") || sel.has("dnsmasq-full"))
+    return [];
+  const matched = [...PROXY_DNSMASQ_APPS].filter((p) => sel.has(p));
+  if (!matched.length) return [];
+  return [
+    {
+      apps: matched,
+      canAddFull: avail.has("dnsmasq-full"),
+    },
+  ];
+}
+export function imageGuide(item) {
+  const name = String(item?.name || "").toLowerCase();
+  const type = String(item?.type || "").toLowerCase();
+  const fs = String(item?.filesystem || "").toLowerCase();
+  const text = `${type} ${name}`;
+  const isSquash = fs === "squashfs" || text.includes("squashfs");
+  const isExt4 = fs === "ext4" || text.includes("ext4");
+  if (text.includes("combined-efi")) {
+    if (isExt4)
+      return {
+        badge: "x86 UEFI 完整盘（EXT4）",
+        recommended: false,
+        rank: 1,
+        detail:
+          "适用于支持 UEFI 的软路由/虚拟机。EXT4 分区读写灵活、便于扩容装 Docker，但不支持一键恢复出厂设置。",
+      };
+    return {
+      badge: "推荐 · x86 UEFI 完整盘",
+      recommended: true,
+      rank: 0,
+      detail:
+        "适用于大多数现代 x86 软路由与虚拟机（UEFI 启动）。SquashFS 只读底包，改错配置可一键恢复出厂，日常最稳妥。",
+    };
+  }
+  if (text.includes("combined")) {
+    if (isExt4)
+      return {
+        badge: "x86 传统 BIOS 完整盘（EXT4）",
+        recommended: false,
+        rank: 3,
+        detail:
+          "适用于仅支持传统 Legacy BIOS 启动的老主板；EXT4 便于扩容分区，不支持一键恢复出厂。",
+      };
+    return {
+      badge: "x86 传统 BIOS 完整盘",
+      recommended: false,
+      rank: 2,
+      detail:
+        "适用于仅支持传统 Legacy BIOS 的老式 x86 主板；SquashFS 支持一键恢复出厂设置。",
+    };
+  }
+  if (text.includes("sysupgrade")) {
+    if (isExt4)
+      return {
+        badge: "升级 / 写盘镜像（EXT4）",
+        recommended: false,
+        rank: 1,
+        detail:
+          "适合 ARM 软路由（如 R5S/R4S）写盘或已有系统升级；EXT4 方便扩容根分区，不支持一键恢复出厂。",
+      };
+    return {
+      badge: "推荐 · 升级刷机包",
+      recommended: true,
+      rank: 0,
+      detail:
+        "已安装 OpenWrt / ImmortalWrt 时在网页「备份与升级」直接上传（ARM/TF 卡设备也常用此包写盘）。SquashFS 支持恢复出厂。",
+    };
+  }
+  if (text.includes("factory")) {
+    return {
+      badge: "首次刷机（原厂转刷）",
+      recommended: false,
+      rank: 2,
+      detail:
+        "路由器当前仍为厂商原厂固件、首次刷入 OpenWrt 时使用；如果已经是 OpenWrt/ImmortalWrt 请改选 sysupgrade。",
+    };
+  }
+  if (text.includes("initramfs")) {
+    return {
+      badge: "内存临时镜像（仅过渡/救砖）",
+      recommended: false,
+      rank: 8,
+      detail:
+        "仅运行在内存中，断电重启会丢失全部配置！只用于首次过渡引导或救砖，日常使用请刷入 sysupgrade。",
+    };
+  }
+  if (text.includes("rootfs")) {
+    return {
+      badge: "仅根文件系统（容器/高级）",
+      recommended: false,
+      rank: 9,
+      detail:
+        "不含内核与引导分区，仅用于 Docker 容器或手动制作磁盘镜像，常规路由器刷机请勿选此文件。",
+    };
+  }
+  return {
+    badge: isSquash ? "SquashFS 镜像" : isExt4 ? "EXT4 镜像" : "固件镜像",
+    recommended: false,
+    rank: 5,
+    detail: "请结合该机型的官方安装文档核对启动方式与刷写步骤。",
+  };
+}
+export function firmwareSelectionTips(items) {
+  const texts = (items || []).map(
+    (i) => `${i?.type || ""} ${i?.name || ""} ${i?.filesystem || ""}`.toLowerCase(),
+  );
+  const has = (kw) => texts.some((t) => t.includes(kw));
+  const tips = [];
+  if (has("combined-efi") || has("combined")) {
+    tips.push(
+      "x86 软路由 / 虚拟机新装：UEFI 主板选「combined-efi」（推荐），老式传统 BIOS 选「combined」。",
+    );
+  }
+  if (has("sysupgrade")) {
+    tips.push(
+      "已有 OpenWrt / ImmortalWrt 升级：选「sysupgrade」直接在后台「系统 → 备份与升级」上传。",
+    );
+  }
+  if (has("factory")) {
+    tips.push(
+      "从原厂固件首次刷机：优先选「factory」（部分机型需先刷 initramfs 过渡再升级 sysupgrade）。",
+    );
+  }
+  if (has("squashfs") && has("ext4")) {
+    tips.push(
+      "SquashFS vs EXT4：日常稳定推荐 SquashFS（支持一键恢复出厂）；需要大空间装 Docker 或手动调整分区可选 EXT4。",
+    );
+  }
+  if (has("initramfs") || has("rootfs")) {
+    tips.push(
+      "避坑提醒：「initramfs」重启不保存配置，「rootfs」不含内核引导，普通长期使用不要单独刷这两个。",
+    );
+  }
+  return tips;
+}
 export function imagePurpose(name, type = "") {
-  const t = (String(type) + " " + String(name)).toLowerCase();
-  if (t.includes("combined-efi")) return "x86 UEFI 完整盘镜像";
-  if (t.includes("combined")) return "x86 BIOS 完整盘镜像";
-  if (t.includes("sysupgrade")) return "升级刷机（保留/覆盖现有系统）";
-  if (t.includes("factory")) return "首次刷机（原厂固件转刷）";
-  if (t.includes("initramfs")) return "内存临时启动（排障/过渡）";
-  if (t.includes("rootfs")) return "仅根文件系统（容器/特殊引导）";
-  return "";
+  return imageGuide({ name, type }).badge;
 }
 export function validateExtraFile(path, content) {
   if (
@@ -265,7 +404,7 @@ export function buildRequest({
     profile: device.id,
     packages: [...new Set(packages)].sort(),
     diff_packages: false,
-    client: "w-ui/1.3.0",
+    client: "w-ui/1.4.0",
   };
   if (req.packages.some((p) => !validPkg(p, true)))
     throw Error("请检查软件包名称（不可移除核心系统包）");
