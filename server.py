@@ -11,6 +11,7 @@ import re
 import secrets
 import shutil
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -23,11 +24,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 import imagebuilder as ib
 
 VERSION = "1.3.0"
 REPO_SLUG = "cnet999/w-ui"
-ROOT = Path(__file__).resolve().parent
 PUBLIC = ("/logo.svg", "/style.css")
 MIME = {
     "html": "text/html; charset=utf-8",
