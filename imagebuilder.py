@@ -1504,16 +1504,20 @@ def _allow_unsigned_packages(src, is_apk, report):
         makefile = src / "Makefile"
         if makefile.is_file():
             text = makefile.read_text(encoding="utf8")
-            if "--allow-untrusted" not in text:
-                updated, count = re.subn(
+            updated = text.replace(
+                "$(if $(CONFIG_SIGNATURE_CHECK),,--allow-untrusted)",
+                "--allow-untrusted",
+            )
+            if updated == text and "--allow-untrusted" not in text:
+                updated, _ = re.subn(
                     r"(?m)^(APK\s*[:?]?=\s*[^\n]+)$",
                     r"\1 --allow-untrusted",
                     text,
                     count=1,
                 )
-                if count:
-                    makefile.write_text(updated, encoding="utf8")
-                    report("已为本次构建临时启用 apk --allow-untrusted（用于第三方源/本地包）")
+            if updated != text:
+                makefile.write_text(updated, encoding="utf8")
+                report("已为本次构建临时启用 apk --allow-untrusted（用于第三方源/本地包）")
     else:
         repo_conf = src / "repositories.conf"
         if repo_conf.is_file():
@@ -1550,10 +1554,18 @@ def _apply_custom_feeds_and_local_pkgs(src, req, arch, cfg, local_pkgs_dir, repo
             if feed.get("key_url"):
                 try:
                     key_bytes = fetch(feed["key_url"], 32 * 1024, report=report)
-                    keys_dir.mkdir(exist_ok=True)
-                    ext = ".pub" if feed["key_url"].endswith(".pub") else ".pem"
-                    (keys_dir / f"wui-{feed['name']}{ext}").write_bytes(key_bytes)
-                    report(f"已导入第三方源公钥 · {feed['name']}")
+                    is_pem = b"BEGIN PUBLIC KEY" in key_bytes
+                    is_usign = b"untrusted comment:" in key_bytes
+                    if is_apk and is_pem:
+                        keys_dir.mkdir(exist_ok=True)
+                        (keys_dir / f"wui-{feed['name']}.pem").write_bytes(key_bytes)
+                        report(f"已导入第三方源 APK 公钥 · {feed['name']}")
+                    elif not is_apk and is_usign:
+                        keys_dir.mkdir(exist_ok=True)
+                        (keys_dir / f"wui-{feed['name']}.pub").write_bytes(key_bytes)
+                        report(f"已导入第三方源 opkg 公钥 · {feed['name']}")
+                    else:
+                        used_untrusted = True
                 except Exception as exc:  # noqa: BLE001
                     report(f"导入公钥 {feed['name']} 失败 · {exc}")
                     used_untrusted = True
@@ -1593,6 +1605,8 @@ def _apply_custom_feeds_and_local_pkgs(src, req, arch, cfg, local_pkgs_dir, repo
             report(f"已加载 {len(copied)} 个本地插件包到 packages/ · {', '.join(copied[:8])}")
     if used_untrusted and allow_unsigned:
         _allow_unsigned_packages(src, is_apk, report)
+        return True
+    return False
 
 
 def build(
@@ -1633,7 +1647,7 @@ def build(
             out.mkdir()
             _apply_mirror(src, req["os"], report)
             arch = _detect_arch(src, folder / "source.json")
-            _apply_custom_feeds_and_local_pkgs(
+            unsigned_used = _apply_custom_feeds_and_local_pkgs(
                 src, req, arch, cfg, local_packages, report
             )
             # Keep dl outside the workspace. Never run 'make clean' against a shared dl.
@@ -1647,7 +1661,10 @@ def build(
                 shutil.rmtree(dl)
             dl.symlink_to(cache, target_is_directory=True)
             stage("安装软件包并生成镜像")
-            execute(command(req, src, out, report), src, 2400, log, report)
+            make_cmd = command(req, src, out, report)
+            if unsigned_used:
+                make_cmd.append("CONFIG_SIGNATURE_CHECK=")
+            execute(make_cmd, src, 2400, log, report)
             stage("核对设备并计算 SHA-256")
             images = collect(req, out, official)
             finished = tmp / "finished"

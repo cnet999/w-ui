@@ -29,7 +29,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 import imagebuilder as ib
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 REPO_SLUG = "cnet999/w-ui"
 PUBLIC = ("/logo.svg", "/style.css")
 MIME = {

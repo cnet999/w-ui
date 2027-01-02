@@ -404,7 +404,7 @@ export function buildRequest({
     profile: device.id,
     packages: [...new Set(packages)].sort(),
     diff_packages: false,
-    client: "w-ui/1.4.0",
+    client: "w-ui/1.4.1",
   };
   if (req.packages.some((p) => !validPkg(p, true)))
     throw Error("请检查软件包名称（不可移除核心系统包）");

@@ -1,4 +1,4 @@
-# w-ui 1.4.0
+# w-ui 1.4.1
 
 个人使用的 OpenWrt / ImmortalWrt 固件工作台。用同一份机型和插件选择，切换官方队列或本机 ImageBuilder；支持国内镜像源与代理、**自定义第三方软件源（PassWall / PassWall2 / Nikki）与本地 `.ipk`/`.apk` 插件包上传打包（OpenClash 等）**、默认包冲突排除、配置方案模板、自定义启动脚本与文件注入、任务取消、固件选型说明、Webhook 通知及环境诊断，兼容 Lucky 反向代理。
 
@@ -26,22 +26,22 @@ python3 server.py --preview
 
 ### 从旧版升级
 
-仓库发布标签 `v1.4.0` 后，已安装用户执行以下命令。请等待正在运行的本地任务完成后再升级。旧版直接执行 `w-ui upgrade` 会继续获取原先固定的版本，请明确传入新标签。
+仓库发布标签 `v1.4.1` 后，已安装用户执行以下命令。请等待正在运行的本地任务完成后再升级。旧版直接执行 `w-ui upgrade` 会继续获取原先固定的版本，请明确传入新标签。
 
 ```bash
-sudo w-ui upgrade cnet999/w-ui v1.4.0
+sudo w-ui upgrade cnet999/w-ui v1.4.1
 ```
 
 若只推送了 main 分支，请确认分支已包含新版，然后使用 `sudo w-ui upgrade cnet999/w-ui main`。升级保留账号、监听地址和端口、缓存及已有固件，服务重启后旧登录会话失效。v1.1.0 的下载器采用固定文件清单，首次跨版本升级会自动调用新版安装器补齐文件。升级后重新加载登录页再登录。
 
 ### 一键部署命令（推荐）
 
-在 Linux 服务器上直接复制以下任意一行命令执行即可完成安装。可以锁定 `v1.4.0` 发布版本，也可以跟随 `main` 分支。
+在 Linux 服务器上直接复制以下任意一行命令执行即可完成安装。可以锁定 `v1.4.1` 发布版本，也可以跟随 `main` 分支。
 
-**安装已发布的 `v1.4.0`**
+**安装已发布的 `v1.4.1`**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/cnet999/w-ui/v1.4.0/install.sh | sudo bash -s -- cnet999/w-ui v1.4.0
+curl -fsSL https://raw.githubusercontent.com/cnet999/w-ui/v1.4.1/install.sh | sudo bash -s -- cnet999/w-ui v1.4.1
 ```
 
 **安装最新 `main` 分支**
@@ -53,7 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/cnet999/w-ui/main/install.sh | sudo
 直接使用 root 用户时可去掉 `sudo`。如需自定义仓库或版本（标签 / 分支 / 完整提交 SHA），可使用以下命令。
 
 ```bash
-REPO=cnet999/w-ui; REF=v1.4.0; curl -fsSL "https://raw.githubusercontent.com/$REPO/$REF/install.sh" | sudo bash -s -- "$REPO" "$REF"
+REPO=cnet999/w-ui; REF=v1.4.1; curl -fsSL "https://raw.githubusercontent.com/$REPO/$REF/install.sh" | sudo bash -s -- "$REPO" "$REF"
 ```
 
 线上安装仅从指定仓库的压缩包中读取运行所需文件，上限 16 MiB。分支、标签请使用不包含斜杠的名称。你也可以在 **Actions → 检查与部署命令 → 成功运行的摘要** 复制对应提交的安装命令。
@@ -94,14 +94,14 @@ ssh -N -L 127.0.0.1:8877:127.0.0.1:8877 -p 22 user@server
 
 ### Lucky 反向代理
 
-v1.4.0 不设登录域名、IP 和前端端口白名单。浏览器可以通过自定义域名、IP 和非标准端口登录。更换外部域名或端口时，只需调整 Lucky 对应的规则与证书。
+v1.4.1 不设登录域名、IP 和前端端口白名单。浏览器可以通过自定义域名、IP 和非标准端口登录。更换外部域名或端口时，只需调整 Lucky 对应的规则与证书。
 
 - 在 Lucky 的 Web 服务中添加反向代理子规则，前端域名只填域名，监听端口由 Lucky 配置。建议使用 HTTPS，确保证书覆盖该域名。
 - 将整个域名的根路径 `/` 转发到 `http://可达的服务器IP:实际监听端口`。同机同网络空间可直接使用回环地址。Lucky 在另一台主机或容器中时，请选择可达的内网 IP 并配置相应监听。不要把 `0.0.0.0` 当作代理目标。
 - 支持保留原始 Host 或将 Host 改写为上游地址。不需要手动伪造 Origin、Referer 或 Cookie。HTTPS 入口建议由 Lucky 设置 `X-Forwarded-Proto: https`。
 - 请关闭登录页和面板的代理缓存，保留 Cookie、Set-Cookie、X-WUI-CSRF、POST 请求体及相对重定向。表单令牌与当前浏览器绑定，30 分钟后过期。提示过期时请重新加载页面。
 - 外部登录地址与后端监听地址独立。升级不会主动改变监听范围，也不会修改 Lucky。对外提供管理面板时，请使用 HTTPS 和强密码。
-- 排查 403 时，可先在服务器执行 `curl -sSI http://127.0.0.1:8877/ -H 'Host: panel.example.org:8888'`（按实际监听设置替换 IP 和端口），预期为 HTTP 200 和 `Server: w-ui/1.4.0`。如果代理仍返回其他页面，请核对规则、端口、访问控制、证书与代理日志。
+- 排查 403 时，可先在服务器执行 `curl -sSI http://127.0.0.1:8877/ -H 'Host: panel.example.org:8888'`（按实际监听设置替换 IP 和端口），预期为 HTTP 200 和 `Server: w-ui/1.4.1`。如果代理仍返回其他页面，请核对规则、端口、访问控制、证书与代理日志。
 
 ## 固件下载选型说明
 

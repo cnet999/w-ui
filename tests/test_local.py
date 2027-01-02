@@ -389,8 +389,11 @@ class Local(unittest.TestCase):
             "https://downloads.openwrt.org/releases/25.12.7/packages/x86_64/base/packages.adb\n",
             encoding="utf8",
         )
-        (apk_src / "Makefile").write_text("APK := staging_dir/host/bin/apk\n", encoding="utf8")
-        ib._apply_custom_feeds_and_local_pkgs(
+        (apk_src / "Makefile").write_text(
+            "APK := staging_dir/host/bin/apk $(if $(CONFIG_SIGNATURE_CHECK),,--allow-untrusted)\n",
+            encoding="utf8",
+        )
+        unsigned_flag = ib._apply_custom_feeds_and_local_pkgs(
             apk_src,
             {**REQ, "version": "25.12.7"},
             "x86_64",
@@ -398,11 +401,13 @@ class Local(unittest.TestCase):
             b.packages_dir,
             ib.quiet,
         )
+        self.assertTrue(unsigned_flag)
         self.assertIn(
             "https://example.com/packages-25.12/x86_64/passwall_luci/packages.adb",
             (apk_src / "repositories").read_text(encoding="utf8"),
         )
         self.assertIn("--allow-untrusted", (apk_src / "Makefile").read_text(encoding="utf8"))
+        self.assertNotIn("CONFIG_SIGNATURE_CHECK", (apk_src / "Makefile").read_text(encoding="utf8"))
 
         # Delete local package
         b.delete_package("luci-app-openclash_0.46.0_all.ipk")
