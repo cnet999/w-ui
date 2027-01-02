@@ -72,7 +72,7 @@ class Local(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def fetch(self, url, limit, output=None):
+    def fetch(self, url, limit, output=None, report=ib.quiet):
         self.urls.append(url)
         filename = url.rsplit("/", 1)[1]
         profiles = json.dumps(
@@ -149,7 +149,7 @@ class Local(unittest.TestCase):
         self.bad = True
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             ib.prepare(REQ, b.cache / item["key"], lambda _: None)
-        self.assertFalse((b.cache / item["key"] / "download.part").exists())
+        self.assertFalse(list((b.cache / item["key"]).glob("*.part")))
         restarted.clear(item["key"])
         self.assertFalse(restarted.status()["caches"])
 
@@ -216,6 +216,7 @@ class Local(unittest.TestCase):
         self.assertEqual(item["state"], "done", item.get("error"))
         self.assertTrue((b.cache / item["key"] / "dl/package.apk").is_file())
         self.assertEqual((b.files / item["id"] / IMAGE).read_bytes(), b"output")
+        self.assertIn("echo cached", b.logs(item["id"])["text"])
         self.assertFalse(list(b.work.iterdir()))
 
 
@@ -269,6 +270,7 @@ class Accounts(unittest.TestCase):
     def test_account_update_and_rotation(self):
         self.assertEqual(self.request("/api/session")[0], 401)
         self.assertEqual(self.request("/api/download/" + "1" * 32 + "/0")[0], 401)
+        self.assertEqual(self.request("/api/log/" + "1" * 32)[0], 401)
         first = self.login("admin", self.pw)[1]
         second = self.login("admin", self.pw)[1]
         token = json.loads(self.request("/api/session", first)[2])["csrf"]
@@ -350,6 +352,11 @@ class Accounts(unittest.TestCase):
                 self.assertEqual(code, 200)
                 ident = json.loads(body)["id"]
                 item = backend.builder.lookup(ident)
+                code, _, payload = self.request("/api/log/" + ident, cookie)
+                self.assertEqual(code, 200)
+                self.assertIn("已排队", json.loads(payload)["text"])
+                self.assertEqual(self.request("/api/log/../../etc", cookie)[0], 404)
+                self.assertEqual(self.request("/api/log/" + "0" * 32, cookie)[0], 400)
                 out = backend.builder.files / ident
                 out.mkdir()
                 (out / IMAGE).write_bytes(b"abc")

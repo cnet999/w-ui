@@ -1116,6 +1116,73 @@ pre {
   max-height: 15em;
   overflow: auto;
 }
+.transfer {
+  margin: 16px 0;
+  padding: 14px 16px;
+  background: var(--soft);
+  border-radius: 10px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.transfer .line,
+.log-tools {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 4px 12px;
+}
+.transfer strong {
+  color: var(--sea);
+  font-size: 15px;
+}
+.transfer-status,
+.log-tools button {
+  margin-left: auto;
+}
+.transfer progress {
+  display: block;
+  width: 100%;
+  height: 7px;
+  margin: 9px 0;
+  accent-color: var(--sea);
+  background: var(--line);
+  border: 0;
+  border-radius: 5px;
+  overflow: hidden;
+}
+.transfer progress::-webkit-progress-bar {
+  background: var(--line);
+}
+.transfer progress::-webkit-progress-value {
+  background: var(--sea);
+  border-radius: 5px;
+}
+.transfer progress::-moz-progress-bar {
+  background: var(--sea);
+}
+.log-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  margin-bottom: 4px;
+}
+dialog:has(#logText) {
+  width: min(800px, 94vw);
+}
+#logText {
+  background: #141c28;
+  color: #dbe7f4;
+  line-height: 1.7;
+  max-height: 43dvh;
+  min-height: 140px;
+  border-radius: 10px;
+  overscroll-behavior: contain;
+  tab-size: 2;
+}
+@media (max-width: 560px) {
+  .transfer-status {
+    flex-basis: 100%;
+  }
+}
 .usage {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

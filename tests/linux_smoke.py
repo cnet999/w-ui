@@ -66,8 +66,11 @@ class Client:
                 stage = item["stage"]
                 print(req["os"], action, stage, flush=True)
             if item["state"] == "failed":
+                print(self.api("log/" + job_id)["text"][-3000:])
                 raise RuntimeError(item["error"])
             if item["state"] == "done":
+                log = self.api("log/" + job_id)
+                assert "任务完成" in log["text"]
                 return item
             time.sleep(3)
         raise TimeoutError("本地任务超时")

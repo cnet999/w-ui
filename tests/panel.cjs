@@ -28,7 +28,8 @@ const fs = require("node:fs");
       errors = [],
       posts = [];
     let cache = [],
-      builds = 0;
+      builds = 0,
+      log = "第 1/3 次请求 · sha256sums\nHTTP 206 · <script>test</script>";
     const image = {
       name: "test-image.img.gz",
       type: "combined-efi",
@@ -89,6 +90,12 @@ const fs = require("node:fs");
             reason: "",
           },
         });
+      if (path.startsWith("/api/log/")) {
+        const current = jobs.find((j) => path.endsWith(j.id));
+        return route.fulfill({
+          json: { text: log, state: current.state, stage: current.stage },
+        });
+      }
       const data = req.postDataJSON();
       if (!req.headers()["x-wui-csrf"]) errors.push("no csrf");
       const id = String(jobs.length + 1).repeat(32);
@@ -101,6 +108,17 @@ const fs = require("node:fs");
         kind: path.slice(5),
       };
       if (path === "/api/preload") {
+        job.state = "running";
+        job.stage = "下载 ImageBuilder";
+        job.progress = {
+          name: "openwrt-imagebuilder-25.12.7-x86-64.Linux-x86_64.tar.zst",
+          total: 40 * 1024 ** 2,
+          received: 15 * 1024 ** 2,
+          threads: 4,
+          rate: 2 * 1024 ** 2,
+          updated: Date.now(),
+          phase: "reading",
+        };
         cache = [
           {
             key: "openwrt-25.12.7-x86-64",
@@ -132,6 +150,57 @@ const fs = require("node:fs");
     await page.click('[data-mode="local"]');
     await page.click("#prepare");
     await page.click("#submitLocal");
+    fs.mkdirSync(".local", { recursive: true });
+    await page.waitForSelector("#localJobs progress");
+    assert.match(
+      await page.innerText(".transfer"),
+      /37\.5%[\s\S]*15.0 MiB[\s\S]*2.0 MiB\/s[\s\S]*4 线程/,
+    );
+    await page.screenshot({
+      animations: "disabled",
+      path: ".local/transfer.png",
+    });
+    await page.click('[data-local-do="log"]');
+    await page.waitForSelector("#saveLog:enabled");
+    assert.equal(await page.innerText("#logText"), log);
+    assert.equal(await page.locator("#logText script").count(), 0);
+    const [download] = await Promise.all([
+      page.waitForEvent("download"),
+      page.click("#saveLog"),
+    ]);
+    assert.equal(fs.readFileSync(await download.path(), "utf8"), log);
+    await page.setViewportSize({ width: 340, height: 720 });
+    assert.ok(
+      await page.evaluate(
+        () =>
+          document.body.scrollWidth <= innerWidth &&
+          document.querySelector("dialog").scrollWidth <= innerWidth,
+      ),
+    );
+    log += "\n单段重试";
+    jobs[0].progress = {
+      ...jobs[0].progress,
+      total: null,
+      threads: 1,
+      received: 20 * 1024 ** 2,
+    };
+    await page.waitForFunction(() =>
+      document.getElementById("logText").textContent.endsWith("单段重试"),
+    );
+    await page.waitForSelector("#localJobs progress:not([value])");
+    await page.waitForSelector("#logTransfer progress:not([value])");
+    await page.screenshot({
+      animations: "disabled",
+      path: ".local/log-mobile.png",
+    });
+    jobs[0].state = "done";
+    jobs[0].stage = "已完成";
+    log += "\nSHA-256 校验通过";
+    await page.waitForFunction(() =>
+      document.getElementById("logText").textContent.endsWith("校验通过"),
+    );
+    await page.click("#close");
+    await page.setViewportSize({ width: 1380, height: 884 });
     await page.waitForSelector("#localJobs .done");
     await page.click('[data-page="cache"]');
     await page.waitForSelector("[data-clear]");

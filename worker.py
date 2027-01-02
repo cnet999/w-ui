@@ -20,6 +20,19 @@ import imagebuilder as ib
 SOCKET = "/run/w-ui-builder/control"
 WEB_RUNTIME = Path("/run/w-ui-web")
 JOB = re.compile(r"[0-9a-f]{32}")
+LOG_LIMIT = 64 * 1024
+
+
+def clean_line(message):
+    message = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", message)
+    message = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", message)
+    message = re.sub(r"(?i)(https?://)[^/\s@]+@", r"\1***@", message)
+    message = re.sub(r"(?i)(https?://[^\s?]+)\?\S+", r"\1?***", message)
+    return re.sub(
+        r"(?i)\b(password|token|authorization|cookie)\s*[:=]\s*[^\n]+",
+        r"\1=***",
+        message,
+    )
 
 
 def total_size(folder):
@@ -72,6 +85,7 @@ class Builder:
                         finished=now(),
                     )
                 else:
+                    self.log(item, "构建服务重启，任务已中断。请重试。")
                     self.update(
                         item,
                         state="failed",
@@ -87,6 +101,29 @@ class Builder:
             updated = {**item, **fields}
             ib.save(self.records / (item["id"] + ".json"), updated)
             item.update(fields)
+
+    def log(self, item, message):
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+        line = f"[{stamp}] {clean_line(message)}\n".encode()
+        path = self.records / (item["id"] + ".log")
+        with self.lock:
+            with path.open("ab") as stream:
+                stream.write(line)
+                size = stream.tell()
+            if size > LOG_LIMIT * 2:
+                path.write_bytes(path.read_bytes()[-LOG_LIMIT:])
+
+    def logs(self, ident):
+        with self.lock:
+            item = self.lookup(ident)
+            path = self.records / (ident + ".log")
+            if path.is_file():
+                data = path.read_bytes()[-LOG_LIMIT:].decode("utf8", "replace")
+            else:
+                data = "旧版任务未记录详细日志。重试后可查看新任务日志。\n" + item.get(
+                    "error", item["stage"]
+                )
+            return {"text": data, "state": item["state"], "stage": item["stage"]}
 
     def submit(self, action, data):
         req = ib.validate(data)
@@ -110,6 +147,10 @@ class Builder:
                 "request": req,
             }
             self.update(item, state="queued", stage="等待本地构建服务", images=[])
+            self.log(
+                item,
+                f"已排队 · {req['os']} {req['version']} · {req['target']} · {req['profile']}",
+            )
             self.jobs[item["id"]] = item
             self.todo.put(item)
             return {"id": item["id"]}
@@ -121,7 +162,21 @@ class Builder:
         self.update(item, state="running", stage="准备中")
 
         def stage(msg):
-            self.update(item, stage=msg)
+            self.log(item, msg)
+            self.update(item, stage=msg, progress=None)
+
+        def report(message="", progress=None):
+            if progress is not None:
+                # Live counters need no fsync per chunk. The final update persists failures.
+                with self.lock:
+                    previous = item.get("progress") or {}
+                    if previous.get("name") == progress["name"] and not progress.get(
+                        "total"
+                    ):
+                        progress = dict(progress, total=previous.get("total"))
+                    item["progress"] = dict(progress, updated=now())
+            if message:
+                self.log(item, message)
 
         try:
             images = ib.build(
@@ -131,17 +186,30 @@ class Builder:
                 self.files / item["id"],
                 stage,
                 item["kind"] == "preload",
+                report,
             )
         except Exception as exc:  # noqa: BLE001 - isolate a failed task from subsequent jobs
+            error = clean_line(str(exc))[:3000] or "构建失败"
+            self.log(item, "失败 · " + error)
             self.update(
                 item,
                 state="failed",
-                error=str(exc)[:3000] or "构建失败",
+                error=error,
                 finished=now(),
             )
         else:
+            self.log(
+                item,
+                "任务完成"
+                + (f"，生成 {len(images)} 个镜像" if images else "，工具已缓存"),
+            )
             self.update(
-                item, state="done", stage="已完成", images=images, finished=now()
+                item,
+                state="done",
+                stage="已完成",
+                images=images,
+                finished=now(),
+                progress=None,
             )
 
     def loop(self):
@@ -167,6 +235,7 @@ class Builder:
         disk = shutil.disk_usage(self.root)
         result = {
             "jobs": jobs,
+            "now": now(),
             "free": disk.free,
             "total": disk.total,
             "reason": ib.environment(),
@@ -214,6 +283,7 @@ class Builder:
             folder = self.files / ident
             if folder.exists():
                 shutil.rmtree(folder)
+            (self.records / (ident + ".log")).unlink(missing_ok=True)
             (self.records / (ident + ".json")).unlink()
             del self.jobs[ident]
             return {}
@@ -254,6 +324,8 @@ class Builder:
             return {"ok": True}
         if action == "status":
             return self.status(data.get("cache", True))
+        if action == "log":
+            return self.logs(data.get("id"))
         if action in ("build", "preload"):
             return self.submit(action, data)
         if action == "clear":

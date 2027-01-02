@@ -36,6 +36,7 @@ export function initPanel({
     local = [],
     caches = [],
     issue = "正在连接构建服务…",
+    serverTime = 0,
     counter = 0,
     loading = false;
   const error = (id, s) => {
@@ -223,6 +224,99 @@ export function initPanel({
     }
   };
 
+  function transfer(j) {
+    const p = j.progress;
+    if (!p || (!active(j) && p.phase !== "paused")) return "";
+    const known = p.total > 0 && p.received <= p.total;
+    const percent = known
+      ? Math.floor((p.received / p.total) * 1000) / 10
+      : null;
+    const idle = Math.floor((serverTime - p.updated) / 1000);
+    const mode =
+      p.threads != null
+        ? p.threads
+          ? p.threads + " 线程"
+          : "分段完成"
+        : "单线程 · 第 " + p.attempt + "/3 次";
+    const status =
+      p.phase === "merging"
+        ? "正在合并"
+        : p.phase === "retry"
+          ? "等待重试"
+          : p.phase === "complete"
+            ? "下载完成"
+            : p.phase === "connecting"
+              ? p.received
+                ? "正在连接，准备续传"
+                : "正在连接下载源"
+              : idle >= 5
+                ? "已 " + idle + " 秒没有新数据"
+                : p.rate > 0
+                  ? bytes(p.rate) + "/s"
+                  : "接收数据中";
+    return `<div class="transfer">
+      <div class="line"><strong>${known ? percent + "%" : "大小未知"}</strong>
+      <span>${bytes(p.received)}${known ? " / " + bytes(p.total) : " 已下载"}</span>
+      <span class="transfer-status">${p.phase === "paused" ? "下载中断 · 重试时尝试续传" : status + " · " + mode}</span></div>
+      <progress aria-label="文件下载进度" ${known ? 'value="' + p.received + '" max="' + p.total + '"' : ""}></progress>
+      <div class="dim">${esc(p.name)}</div></div>`;
+  }
+
+  function openLog(job) {
+    modal(
+      "任务日志",
+      `<div class="log-title">${esc(label(job.request))}</div>
+      <div id="logStage" class="dim"></div><div id="logTransfer"></div>
+      <pre id="logText" tabindex="0" aria-label="任务输出">正在读取日志…</pre>
+      <div class="line log-tools"><span class="dim">最近 64 KiB · UTC 时间</span>
+      <button class="outline" id="saveLog" disabled>${icon("download")}下载日志</button></div>`,
+    );
+    const content = $("logText"),
+      save = $("saveLog");
+    save.onclick = () => {
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(
+        new Blob([content.textContent], { type: "text/plain;charset=utf-8" }),
+      );
+      link.download = "w-ui-" + job.id + ".log";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+    };
+    const visible = () => content.isConnected && $("dialog").open;
+    async function poll() {
+      if (!visible()) return;
+      if (document.hidden) return setTimeout(poll, 2000);
+      try {
+        const data = await api("log/" + job.id);
+        if (!visible()) return;
+        const follow =
+          save.disabled ||
+          content.scrollHeight - content.clientHeight - content.scrollTop < 24;
+        if (data.text !== content.textContent) {
+          content.textContent = data.text;
+          if (follow) content.scrollTop = content.scrollHeight;
+        }
+        save.disabled = false;
+        text(
+          "logStage",
+          data.state === "failed"
+            ? "失败 · " + data.stage
+            : data.stage + (active(data) ? " · 自动刷新" : ""),
+        );
+        $("logTransfer").innerHTML = active(data)
+          ? transfer(local.find((j) => j.id === job.id) || job)
+          : "";
+        if (!active(data)) return;
+      } catch (e) {
+        if (!visible()) return;
+        text("logStage", "读取失败 · " + e.message + " · 稍后重试");
+        if (save.disabled) content.textContent = "";
+      }
+      setTimeout(poll, 2000);
+    }
+    poll();
+  }
+
   function renderLocal() {
     $("localJobs").innerHTML = local
       .map((j) => {
@@ -243,11 +337,13 @@ export function initPanel({
       <div class="line"><h2><span class="tag">${title}</span>${esc(j.request.profile)}</h2><span class="state ${active(j) ? "pending" : esc(j.state)}">${esc(state)}</span></div>
       <p>${esc(providers[j.request.os])} ${esc(j.request.version)} · ${esc(j.request.target)}${pre ? "" : " · 选装 " + j.request.packages.length + " 个软件包"}</p>
       <div class="dim">${esc(date)}${j.finished ? " · 耗时 " + Math.max(1, Math.round((j.finished - j.time) / 1000)) + " 秒" : ""}${j.images.length ? " · " + j.images.length + " 个镜像 · " + bytes(sizeOf(j)) : ""}</div>
+      ${transfer(j)}
       ${j.error ? `<div class="alert">${esc(j.error)}</div>` : ""}
       <div class="actions">
       ${j.images.length ? '<button class="primary" data-local-do="get">下载固件</button>' : ""}
       ${j.state === "failed" ? '<button class="outline" data-local-do="retry">重试</button>' : ""}
       ${j.state === "failed" && !pre ? '<button class="outline" data-local-do="switch">切换到官方构建</button>' : ""}
+      <button class="outline" data-local-do="log">${icon("terminal")}任务日志</button>
       <button class="outline" data-local-do="params">任务详情</button>
       ${!active(j) ? '<button class="plain" data-local-do="delete">' + icon("trash") + (j.images.length ? "删除固件" : "移除记录") + "</button>" : ""}
       </div></article>`;
@@ -272,6 +368,7 @@ export function initPanel({
           })),
           true,
         );
+      if (action === "log") openLog(job);
       if (action === "params")
         modal(
           "本地任务详情",
@@ -303,11 +400,13 @@ export function initPanel({
       return;
     }
     const n = ++counter;
+    lastRefresh = Date.now();
     loading = true;
     try {
       const result = await api(full ? "status" : "status?jobs");
       if (counter !== n) return;
       issue = result.reason || "";
+      serverTime = result.now || Date.now();
       local = result.jobs;
       if (result.caches) {
         caches = result.caches;
@@ -331,7 +430,7 @@ export function initPanel({
     modal(
       title,
       `<h3>${esc(label(req))}</h3>
-      <p>${preload ? "仅下载并校验该平台的 ImageBuilder。软件包会在构建时按需下载。" : "在 w-ui 服务器后台构建，不提交到官方队列。关闭页面后任务会继续。"}</p>
+      <p>${preload ? "下载并校验该平台的 ImageBuilder。支持分段时最多使用 4 个线程，重试时会复用已下载的片段。软件包在构建时按需下载。" : "在 w-ui 服务器后台构建，不提交到官方队列。可在构建记录中查看进度和日志，关闭页面后任务会继续。"}</p>
       ${preload ? "" : "<pre>" + esc(JSON.stringify(req, null, 2)) + "</pre>"}
       <div class="alert" id="submitIssue" hidden></div>
       <button id="submitLocal" class="primary block">${preload ? "开始下载" : "提交本地构建"}</button>
@@ -361,14 +460,16 @@ export function initPanel({
     };
   }
   $("prepare").onclick = () => confirmLocal(true);
+  let lastRefresh = 0;
   setInterval(() => {
     if (
       !loading &&
+      (local.some(active) || Date.now() - lastRefresh >= 4000) &&
       !document.hidden &&
       (local.some(active) || view === "history" || view === "cache" || issue)
     )
       refresh(view === "cache");
-  }, 4000);
+  }, 2000);
   identify();
   return {
     syncMode,

@@ -151,7 +151,7 @@ class Panel(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "w-ui/1.2.0"
+    server_version = "w-ui/1.2.1"
     sys_version = ""
     timeout = 10
 
@@ -377,6 +377,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.local(
                     "status", {"cache": urlsplit(self.path).query != "jobs"}
                 )
+            match = re.fullmatch(r"/api/log/([a-f0-9]{32})", path)
+            if match:
+                return self.local("log", {"id": match[1]})
             match = re.fullmatch(r"/api/download/([a-f0-9]{32})/([0-9]{1,4})", path)
             if match:
                 return self.local(
