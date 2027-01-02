@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       imagebuilder:
-        description: "在临时 Linux 主机上实际构建两次 x86/64 固件（可选）"
+        description: "在临时 Linux 主机上构建 x86/64 或 OpenWrt NanoPi R5S（可选）"
         type: choice
         default: none
-        options: ['none', 'openwrt', 'immortalwrt']
+        options: ['none', 'openwrt', 'immortalwrt', 'openwrt-r5s']
   pull_request:
 permissions:
   contents: read

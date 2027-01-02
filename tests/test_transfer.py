@@ -238,3 +238,14 @@ class Transfer(unittest.TestCase):
         self.assertNotIn("secret", content)
         self.assertLessEqual(len(content), worker.LOG_LIMIT)
         self.assertIn("example.test", content)
+
+    def test_stale_parts_cleaned_on_prefix_resume(self):
+        self.file.write_bytes(RAW[:10])
+        parts = self.file.with_suffix(".parts")
+        parts.mkdir()
+        stale = parts / "0.part"
+        stale.write_bytes(b"stale-data")
+        digest = ib.parallel_download(ROOT + NAME, self.file, len(RAW), self.report)
+        self.assertFalse(stale.exists())
+        self.assertEqual(self.file.read_bytes(), RAW)
+        self.assertEqual(digest, HASH)

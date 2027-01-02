@@ -237,7 +237,7 @@ export function initPanel({
         ? p.threads
           ? p.threads + " 线程"
           : "分段完成"
-        : "单线程 · 第 " + p.attempt + "/3 次";
+        : "单线程 · 第 " + (p.attempt || 1) + "/3 次";
     const status =
       p.phase === "merging"
         ? "正在合并"
@@ -405,6 +405,7 @@ export function initPanel({
     try {
       const result = await api(full ? "status" : "status?jobs");
       if (counter !== n) return;
+      const wasActive = local.some(active);
       issue = result.reason || "";
       serverTime = result.now || Date.now();
       local = result.jobs;
@@ -413,6 +414,9 @@ export function initPanel({
         drawCache(result);
       }
       renderLocal();
+      if (wasActive && !local.some(active) && !result.caches) {
+        refresh(true);
+      }
     } catch (e) {
       if (counter === n) issue = e.message;
     } finally {

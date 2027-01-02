@@ -45,16 +45,31 @@ def fixture():
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:xz") as tar:
         make = (
+            "-include .profiles.mk\n"
+            ".profiles.mk: .targetinfo\n"
+            "\t@$(CURDIR)/scripts/target-metadata.pl profile_mk $< 'x86/64' > $@\n"
             "image:\n"
+            '\ttest "$(PROFILE_NAMES)" = DEVICE_generic\n'
             '\ttest "$(PROFILE)" = generic && test "$(ROOTFS_FILESYSTEM)" = ext4 && test "$(ROOTFS_PARTSIZE)" = 256\n'
             '\ttest "$(PACKAGES)" = "luci luci-app-ddns"\n'
             '\tgrep -q "192.168.1.1" "$(FILES)/etc/uci-defaults/99-w-ui"\n'
             "\techo cached > dl/package.apk\n"
             '\tprintf output > "$(BIN_DIR)/' + IMAGE + '"\n'
         ).encode()
-        entry = tarfile.TarInfo("ib/Makefile")
-        entry.size = len(make)
-        tar.addfile(entry, io.BytesIO(make))
+        script = (
+            b"#!/bin/sh\nset -eu\n"
+            b'test -d "$TMPDIR" && test "$TMPDIR" = "$PWD/tmp" || exit 1\n'
+            b"echo 'PROFILE_NAMES = DEVICE_generic'\n"
+        )
+        for path, data in [
+            ("Makefile", make),
+            (".targetinfo", b"device"),
+            ("scripts/target-metadata.pl", script),
+        ]:
+            entry = tarfile.TarInfo("ib/" + path)
+            entry.size = len(data)
+            entry.mode = 0o644
+            tar.addfile(entry, io.BytesIO(data))
     return buf.getvalue()
 
 
@@ -217,6 +232,8 @@ class Local(unittest.TestCase):
         self.assertTrue((b.cache / item["key"] / "dl/package.apk").is_file())
         self.assertEqual((b.files / item["id"] / IMAGE).read_bytes(), b"output")
         self.assertIn("echo cached", b.logs(item["id"])["text"])
+        self.assertIn("机型清单校验通过", b.logs(item["id"])["text"])
+        self.assertIn("恢复所有者执行权限", b.logs(item["id"])["text"])
         self.assertFalse(list(b.work.iterdir()))
 
 

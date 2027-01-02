@@ -302,6 +302,8 @@ def install(source):
                 switch(old)
                 atomic(UNIT, (old / "w-ui.service").read_bytes(), 0o644)
                 run("daemon-reload", check=False)
+                if previous_builder is not None:
+                    run("restart", builder_unit().name, check=False)
                 run("restart", "w-ui.service", check=False)
         else:
             if UNIT.exists():
@@ -322,7 +324,7 @@ def install(source):
         raise
     if old:
         shutil.rmtree(old)
-    print("w-ui 1.2.1 已就绪，当前监听", address(host, port))
+    print("w-ui 1.2.2 已就绪，当前监听", address(host, port))
     if not updating:
         show_login(pw)
     print("管理命令：sudo w-ui，选择 6 可修改监听地址和端口")
@@ -376,7 +378,7 @@ def main(args):
         return
     guard(True)
     if not args:
-        print("w-ui 1.2.1  当前监听", address(*read_listener()))
+        print("w-ui 1.2.2  当前监听", address(*read_listener()))
         print(
             "1 状态   2 重启   3 升级   4 重置密码   5 卸载   6 修改监听地址和端口   7 安装构建依赖   0 退出"
         )

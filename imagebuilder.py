@@ -20,6 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 MIB = 1024**2
@@ -278,6 +279,10 @@ def parallel_download(url, output, total, report):
         prefix = 0
     blocks = list(range(prefix, total, BLOCK))
     paths = {start: folder / f"{start}.part" for start in blocks}
+    expected_names = {p.name for p in paths.values()}
+    for stale in folder.glob("*.part"):
+        if stale.name not in expected_names:
+            stale.unlink(missing_ok=True)
     counts = {}
     for start, path in paths.items():
         length = min(BLOCK, total - start)
@@ -350,7 +355,14 @@ def parallel_download(url, output, total, report):
                 )
 
         fetch_one(
-            url, end - start, paths[start], notify, (start, total), started, resuming
+            url,
+            end - start,
+            paths[start],
+            notify,
+            (start, total),
+            started,
+            resuming,
+            stop,
         )
 
     if pending:
@@ -375,6 +387,7 @@ def parallel_download(url, output, total, report):
         },
     )
     with output.open("ab") as out:
+        out.seek(0, io.SEEK_END)
         for start, path in paths.items():
             if out.tell() != start or path.stat().st_size != min(BLOCK, total - start):
                 raise ValueError("分段长度异常，已停止合并")
@@ -430,7 +443,9 @@ def fetch(url, limit, output=None, report=quiet):
     return fetch_one(url, limit, output, report)
 
 
-def fetch_one(url, limit, output, report, block=None, began=None, resuming=False):
+def fetch_one(
+    url, limit, output, report, block=None, began=None, resuming=False, stop=None
+):
     opener = urllib.request.build_opener(HTTPSOnly)
     name = url.rsplit("/", 1)[-1]
     host = urllib.parse.urlsplit(url).hostname
@@ -524,7 +539,11 @@ def fetch_one(url, limit, output, report, block=None, began=None, resuming=False
                 f"{message}，{delay} 秒后重试",
                 dict(progress, received=received, phase="retry"),
             )
-            time.sleep(delay)
+            if stop is not None:
+                if stop.wait(delay):
+                    raise concurrent.futures.CancelledError() from exc
+            else:
+                time.sleep(delay)
             attempt += 1
         except ValueError as exc:
             raise ValueError(f"{host} · {name} · {exc}") from exc
@@ -643,6 +662,10 @@ def prepare(req, folder, stage, report=quiet):
     return archive, source["profiles"][req["profile"]]
 
 
+class ExecutionDenied(PermissionError):
+    """The build tools cannot execute in this staging directory."""
+
+
 def execute(args, cwd, limit, log, report=quiet):
     env = {
         "PATH": "/usr/bin:/bin",
@@ -651,6 +674,8 @@ def execute(args, cwd, limit, log, report=quiet):
         "LC_ALL": "C",
         "TZ": "UTC",
     }
+    if args[0] == "make":
+        env["TMPDIR"] = str(cwd / "tmp")
     with log.open("wb") as out, log.open("rb") as stream:
 
         def drain():
@@ -688,10 +713,128 @@ def execute(args, cwd, limit, log, report=quiet):
                     pass
                 proc.wait()
             drain()
+    if proc.returncode or args[-1] == ".profiles.mk":
+        with log.open("rb") as tail:
+            tail.seek(max(0, log.stat().st_size - 65536))
+            if re.search(rb"target-metadata\.pl[^\n]*Permission denied", tail.read()):
+                raise ExecutionDenied("target-metadata.pl 被拒绝执行，无法生成机型清单")
     if proc.returncode:
         raise ValueError(
             f"{args[0]} 执行失败（退出码 {proc.returncode}），请查看任务日志。"
         )
+
+
+def check_execution(src):
+    """Check the same absolute path and credentials that make will use."""
+    if os.statvfs(src).f_flag & getattr(os, "ST_NOEXEC", 0):
+        raise ExecutionDenied("文件系统带有 noexec 挂载选项")
+    probe = src / ".w-ui-exec-check"
+    probe.write_bytes(b"#!/bin/sh\nexit 0\n")
+    probe.chmod(0o700)
+    try:
+        result = subprocess.run(
+            [str(probe.resolve())],
+            cwd=src,
+            env={"PATH": "/usr/bin:/bin"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        if result.returncode:
+            raise ExecutionDenied(f"脚本执行检查失败（退出码 {result.returncode}）")
+    finally:
+        probe.unlink(missing_ok=True)
+
+
+def prepare_profiles(src, profile, log, report):
+    # OpenWrt exports TMPDIR before it runs its own prerequisite checks.
+    (src / "tmp").mkdir(exist_ok=True)
+    makefile = (src / "Makefile").read_text(encoding="utf8")
+    if (
+        "target-metadata.pl profile_mk" not in makefile
+        or ".profiles.mk:" not in makefile
+    ):
+        return
+    script = src / "scripts" / "target-metadata.pl"
+    if script.parent.is_symlink() or script.is_symlink() or not script.is_file():
+        raise ValueError("ImageBuilder 缺少有效的 scripts/target-metadata.pl")
+    mode = script.stat().st_mode & 0o777
+    if not mode & 0o100:
+        script.chmod(mode | 0o100)
+        report("已为本次解包的 target-metadata.pl 恢复所有者执行权限")
+    if not os.access(script, os.X_OK):
+        raise ExecutionDenied("系统不允许执行 target-metadata.pl")
+    # The normal '-include .profiles.mk' can mask failure and report a missing device.
+    # Request this target explicitly using the board/subtarget from the official Makefile.
+    execute(["make", "-s", ".profiles.mk"], src, 120, log, report)
+    index = src / ".profiles.mk"
+    if not index.is_file() or not index.stat().st_size:
+        raise ValueError(
+            "ImageBuilder 未生成机型清单，请检查任务日志中的脚本和 Perl 错误"
+        )
+    names = re.search(
+        r"^PROFILE_NAMES[ \t]*[:+?]?=([^\n]+)",
+        index.read_text(encoding="utf8"),
+        re.MULTILINE,
+    )
+    if names and "\\" not in names[1] and "$" not in names[1]:
+        if not {profile, "DEVICE_" + profile}.intersection(names[1].split()):
+            raise ValueError(
+                f"ImageBuilder 已生成机型清单，但其中没有 {profile}，请核对版本和平台"
+            )
+        report(f"机型清单校验通过 · {profile}")
+
+
+PRIVATE_TEMP_DIRS = (Path("/var/tmp"), Path("/tmp"))
+
+
+@contextmanager
+def tool_directory(work, archive, req, log, stage, report):
+    # Only the extracted tools change location. Output stays beside the persistent
+    # firmware directory so publication remains an atomic rename even across mounts.
+    stage("检查构建目录执行权限")
+    for parent in (work, *PRIVATE_TEMP_DIRS):
+        if not parent.is_dir():
+            report(f"跳过不可用的工作目录 · {parent}")
+            continue
+        with ExitStack() as cleanup:
+            try:
+                directory = cleanup.enter_context(
+                    tempfile.TemporaryDirectory(prefix="tmp-w-ui-", dir=parent)
+                )
+                src = Path(directory) / "builder"
+                src.mkdir()
+                check_execution(src)
+                if shutil.disk_usage(src).free < RESERVE + (1024 + req["size"]) * MIB:
+                    report(f"跳过可用空间不足的工作目录 · {parent}")
+                    continue
+                report(f"构建目录执行检查通过 · {parent}")
+                stage("解包官方构建工具")
+                execute(
+                    [
+                        "tar",
+                        "--no-same-owner",
+                        "--strip-components=1",
+                        "-xf",
+                        str(archive),
+                    ],
+                    src,
+                    180,
+                    log,
+                    report,
+                )
+                stage("检查 ImageBuilder 机型清单")
+                prepare_profiles(src, req["profile"], log, report)
+            except PermissionError as exc:
+                report(f"构建目录 {parent} 无法使用 · {exc}")
+                continue
+            yield src
+            return
+    raise ValueError(
+        "没有可用的构建工具目录，请在任务日志中检查挂载选项、执行权限和可用空间"
+    )
 
 
 def command(req, src, out):
@@ -775,21 +918,14 @@ def build(req, folder, work, destination, stage, preload=False, report=quiet):
     archive, official = prepare(req, folder, stage, report)
     if preload:
         return []
-    with tempfile.TemporaryDirectory(dir=work) as staging:
-        tmp = Path(staging)
-        src = tmp / "builder"
+    with ExitStack() as cleanup:
+        tmp = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=work)))
         out = tmp / "output"
         log = tmp / "build.log"
-        src.mkdir()
-        out.mkdir()
-        stage("解包官方构建工具")
-        execute(
-            ["tar", "--no-same-owner", "--strip-components=1", "-xf", str(archive)],
-            src,
-            180,
-            log,
-            report,
+        src = cleanup.enter_context(
+            tool_directory(work, archive, req, log, stage, report)
         )
+        out.mkdir()
         # Keep dl outside the workspace. Never run 'make clean' against a shared dl.
         cache = folder / "dl"
         cache.mkdir(exist_ok=True)

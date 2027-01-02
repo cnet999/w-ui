@@ -342,19 +342,26 @@ class Request(socketserver.StreamRequestHandler):
         self.wfile.write(json.dumps(value, ensure_ascii=False).encode() + b"\n")
 
     def handle(self):
+        header_sent = False
         try:
             query = json.loads(self.rfile.readline(65537))
             action, data = query["action"], query["data"]
             if action == "download":
                 image, stream = self.server.builder.download(data["id"], data["index"])
                 with stream:
+                    header_sent = True
                     self.send(image)
                     if not data.get("head"):
+                        self.connection.settimeout(300)
                         shutil.copyfileobj(stream, self.wfile, 256 * 1024)
                 return
             self.send(self.server.builder.dispatch(action, data))
         except (KeyError, ValueError, TypeError, OSError) as exc:
-            self.send({"error": str(exc) or "构建服务请求失败"})
+            if not header_sent:
+                try:
+                    self.send({"error": str(exc) or "构建服务请求失败"})
+                except OSError:
+                    pass
 
 
 if sys.platform == "linux":

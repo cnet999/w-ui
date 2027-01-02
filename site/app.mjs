@@ -76,7 +76,11 @@ if (document.querySelector('meta[name="w-ui-session"]')) {
   $("account").hidden = false;
   click("account", async () => {
     try {
-      await fetch("/logout", { method: "POST", headers: { "X-W-UI": "1" } });
+      const res = await fetch("/logout", {
+        method: "POST",
+        headers: { "X-W-UI": "1" },
+      });
+      if (!res.ok) throw Error();
       location.reload();
     } catch {
       toast("退出失败，请重试");
@@ -511,7 +515,7 @@ function renderPackages() {
   names = names.filter(
     (p) =>
       (category !== "驱动" || p.startsWith("kmod-")) &&
-      (category !== "LuCI" || p.startsWith("luci-")) &&
+      (category !== "LuCI" || p === "luci" || p.startsWith("luci-")) &&
       (p + " " + (picks[p]?.[0] || "")).toLowerCase().includes(q),
   );
   $("packageList").innerHTML =
@@ -581,14 +585,21 @@ click("more", () => {
 $("manual").onsubmit = (e) => {
   e.preventDefault();
   if (!device) return;
-  const names = $("packageName").value.trim().split(/\s+/);
+  const raw = $("packageName").value.trim();
+  if (!raw) return;
+  const names = raw.split(/\s+/);
   if (!names.every(validPkg))
     return toast("请用空格分隔有效包名，不能移除设备默认包");
+  let added = 0;
   names.forEach((name) => {
-    if (!device.base.includes(name)) selected.add(name);
+    if (!device.base.includes(name)) {
+      selected.add(name);
+      added++;
+    }
   });
   $("packageName").value = "";
   $("packageQuery").value = "";
+  if (!added) return toast("所填软件包已包含在设备默认包中");
   category = "已选";
   updatePkgs();
 };

@@ -81,7 +81,7 @@ def main():
     parser.add_argument("address")
     parser.add_argument(
         "provider",
-        choices=["openwrt", "immortalwrt", "none"],
+        choices=["openwrt", "immortalwrt", "openwrt-r5s", "none"],
         default="none",
         nargs="?",
     )
@@ -110,12 +110,14 @@ def main():
         return
     if status["reason"]:
         raise RuntimeError(status["reason"])
-    version = {"openwrt": "25.12.7", "immortalwrt": "25.12.3"}[args.provider]
+    r5s = args.provider == "openwrt-r5s"
+    provider = "openwrt" if r5s else args.provider
+    version = {"openwrt": "25.12.7", "immortalwrt": "25.12.3"}[provider]
     req = {
-        "os": args.provider,
+        "os": provider,
         "version": version,
-        "target": "x86/64",
-        "profile": "generic",
+        "target": "rockchip/armv8" if r5s else "x86/64",
+        "profile": "friendlyarm_nanopi-r5s" if r5s else "generic",
     }
     preload = c.run_build("preload", req)
     assert any(
@@ -127,10 +129,11 @@ def main():
             "build",
             {**req, "packages": packages, "filesystem": "ext4", "host": "wui-ci"},
         )
+        image_kind = "friendlyarm_nanopi-r5s-ext4-sysupgrade" if r5s else "combined"
         index = next(
             i
             for i, image in enumerate(job["images"])
-            if "combined" in image["name"] and image["name"].endswith(".img.gz")
+            if image_kind in image["name"] and image["name"].endswith(".img.gz")
         )
         image = job["images"][index]
         content = c.request("/api/download/" + job["id"] + "/" + str(index))

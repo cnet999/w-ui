@@ -151,7 +151,7 @@ class Panel(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "w-ui/1.2.1"
+    server_version = "w-ui/1.2.2"
     sys_version = ""
     timeout = 10
 
@@ -276,6 +276,8 @@ class Handler(BaseHTTPRequestHandler):
                         Content_Disposition=f'attachment; filename="{filename}"',
                     )
                     if self.command != "HEAD":
+                        sock.settimeout(300)
+                        self.connection.settimeout(300)
                         shutil.copyfileobj(stream, self.wfile, 256 * 1024)
         except (OSError, ValueError, KeyError):
             if not sent:
