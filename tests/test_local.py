@@ -236,6 +236,83 @@ class Local(unittest.TestCase):
         self.assertIn("恢复所有者执行权限", b.logs(item["id"])["text"])
         self.assertFalse(list(b.work.iterdir()))
 
+    def test_v130_packages_scripts_files_cancel_settings_cleanup(self):
+        # Safe -pkg exclusion, custom_script, and extra_files
+        ext_req = {
+            **REQ,
+            "packages": ["-dnsmasq", "dnsmasq-full", "luci"],
+            "custom_script": "uci set system.@system[0].zonename='Asia/Shanghai'\nuci commit system",
+            "extra_files": [{"path": "/etc/banner", "content": "hello w-ui\n"}],
+        }
+        validated = ib.validate(ext_req)
+        self.assertIn("-dnsmasq", validated["packages"])
+        # Makefile without ROOTFS_FILESYSTEM no longer crashes
+        (self.root / "Makefile").write_text("image:\n\ttrue\n")
+        msgs = []
+        cmd = ib.command(validated, self.root, self.root / "out", msgs.append)
+        self.assertIn("PACKAGES=-dnsmasq dnsmasq-full luci", cmd)
+        self.assertFalse(any(a.startswith("ROOTFS_FILESYSTEM=") for a in cmd))
+        self.assertTrue(any("ROOTFS_FILESYSTEM" in m for m in msgs))
+        self.assertIn(
+            "Asia/Shanghai",
+            (self.root / "wui-files/etc/uci-defaults/99-w-ui-custom").read_text(encoding="utf8"),
+        )
+        self.assertEqual(
+            (self.root / "wui-files/etc/banner").read_text(encoding="utf8"),
+            "hello w-ui\n",
+        )
+        with self.assertRaises(ValueError):
+            ib.validate({**REQ, "extra_files": [{"path": "/etc/../passwd", "content": "x"}]})
+
+        # Cancel queued job
+        b = self.builder
+        ident = b.submit("preload", REQ)["id"]
+        res = b.cancel(ident)
+        self.assertEqual(res["state"], "cancelled")
+        item = b.todo.get_nowait()
+        b.process(item)
+        self.assertEqual(b.lookup(ident)["state"], "cancelled")
+
+        # Settings validation, persistence & webhook SSRF guard
+        with self.assertRaises(ValueError):
+            b.save_settings({"webhook_url": "http://127.0.0.1:9999/hook"})
+        saved = b.save_settings(
+            {
+                "mirror_openwrt": "https://mirrors.tuna.tsinghua.edu.cn/openwrt",
+                "proxy": "http://192.168.1.2:7890",
+                "catalog_proxy": True,
+                "webhook_url": "https://oapi.dingtalk.com/robot/send?access_token=abc",
+                "keep_jobs": 1,
+            }
+        )
+        self.assertEqual(saved["keep_jobs"], 1)
+        self.assertEqual(worker.Builder(self.root).get_settings()["catalog_proxy"], True)
+
+        # Retention cleanup keeps only newest keep_jobs completed builds
+        ids = []
+        for idx in range(3):
+            jid = b.submit("build", {**REQ, "host": f"r{idx}"})["id"]
+            job = b.todo.get_nowait()
+            out = b.files / jid
+            out.mkdir()
+            (out / IMAGE).write_bytes(b"img")
+            b.update(
+                job,
+                state="done",
+                finished=1000 + idx * 100,
+                images=[{"name": IMAGE, "size": 3, "sha256": digest(b"img")}],
+            )
+            ids.append(jid)
+        cleaned = b.cleanup()
+        self.assertEqual(cleaned["removed"], 2)
+        self.assertIn(ids[-1], b.jobs)
+        self.assertNotIn(ids[0], b.jobs)
+
+        # Diagnostics
+        diag = ib.diagnostics(b.work)
+        self.assertIn("tools", diag)
+        self.assertIn("dirs", diag)
+
 
 class Accounts(unittest.TestCase):
     def setUp(self):

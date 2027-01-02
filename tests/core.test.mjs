@@ -11,6 +11,9 @@ import {
   files,
   decodeBuild,
   privateScript,
+  detectConflicts,
+  imagePurpose,
+  validateExtraFile,
 } from "../site/core.mjs";
 const entries = devices({
   profiles: [
@@ -168,4 +171,26 @@ test("local setup script quotes input and requires complete credentials", () => 
   assert.ok(script.includes("'a'\\''b'"));
   assert.ok(script.includes("'abc$def'"));
   assert.ok(!script.includes("https:"));
+});
+test("supports safe package exclusions, conflict detection, custom scripts, extra files and image purpose", () => {
+  const req = buildRequest({
+    ...options,
+    packages: ["-dnsmasq", "dnsmasq-full", "luci"],
+    custom_script: "uci set system.@system[0].zonename='Asia/Shanghai'\nuci commit system",
+  });
+  assert.deepEqual(req.packages, ["-dnsmasq", "dnsmasq-full", "luci"]);
+  assert.match(req.defaults, /Asia\/Shanghai/);
+  assert.match(req.defaults, /exit 0\n$/);
+  const conflicts = detectConflicts(["dnsmasq-full"], ["base-files", "dnsmasq"]);
+  assert.equal(conflicts.length, 1);
+  assert.equal(conflicts[0].conflict, "dnsmasq");
+  assert.equal(
+    detectConflicts(["dnsmasq-full", "-dnsmasq"], ["base-files", "dnsmasq"]).length,
+    0,
+  );
+  assert.match(imagePurpose("openwrt-25.12.7-x86-64-generic-ext4-combined-efi.img.gz"), /UEFI/);
+  assert.match(imagePurpose("openwrt-sysupgrade.bin"), /升级刷机/);
+  assert.equal(validateExtraFile("/etc/banner", "hello").path, "/etc/banner");
+  assert.throws(() => validateExtraFile("/etc/../passwd", "x"));
+  assert.throws(() => validateExtraFile("/tmp/evil", "x"));
 });

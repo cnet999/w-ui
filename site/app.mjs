@@ -9,6 +9,10 @@ import {
   profile,
   feeds,
   validPkg,
+  PROTECTED_PACKAGES,
+  detectConflicts,
+  imagePurpose,
+  validateExtraFile,
   buildRequest,
   privateScript,
   decodeBuild,
@@ -100,7 +104,7 @@ function page(id) {
           history: "构建记录",
           private: "本地配置",
           cache: "构建缓存",
-          settings: "用户管理",
+          settings: "用户与设置",
         }[id],
       );
   }
@@ -144,35 +148,113 @@ let os = "openwrt",
   category = "推荐",
   limit = 12,
   loading = false,
-  partial = false;
-const kinds = ["推荐", "全部", "LuCI", "驱动", "已选"];
+  partial = false,
+  extraFiles = [];
+const kinds = [
+  "推荐",
+  "全部",
+  "LuCI",
+  "网络代理",
+  "内网穿透",
+  "存储与容器",
+  "主题汉化",
+  "驱动",
+  "已选",
+];
 const picks = {
-  luci: ["LuCI 管理界面", "panel"],
-  "luci-i18n-base-zh-cn": ["简体中文", "translate"],
-  "luci-app-ddns": ["动态 DNS", "globe"],
-  "luci-app-ttyd": ["网页终端", "terminal"],
-  "luci-app-upnp": ["UPnP 端口映射", "network"],
-  "luci-app-sqm": ["智能队列管理", "sliders"],
-  "luci-app-nlbwmon": ["流量统计", "chart"],
-  "luci-app-adblock": ["广告过滤", "shield"],
-  "luci-app-smartdns": ["SmartDNS", "zap"],
-  "luci-app-samba4": ["文件共享", "drive"],
-  "luci-app-attendedsysupgrade": ["在线升级", "sync"],
-  "luci-app-dockerman": ["容器管理", "box"],
-  "luci-app-wol": ["网络唤醒", "zap"],
-  "luci-app-statistics": ["系统统计", "chart"],
-  "luci-app-watchcat": ["网络看门狗", "shield"],
-  "luci-app-opkg": ["软件包管理", "box"],
+  luci: ["LuCI 管理界面", "panel", "推荐"],
+  "luci-i18n-base-zh-cn": ["简体中文语言包", "translate", "主题汉化"],
+  "luci-app-ddns": ["动态 DNS", "globe", "内网穿透"],
+  "luci-app-ttyd": ["网页终端", "terminal", "推荐"],
+  "luci-app-upnp": ["UPnP 端口映射", "network", "内网穿透"],
+  "luci-app-sqm": ["智能队列管理 (SQM)", "sliders", "网络代理"],
+  "luci-app-nlbwmon": ["局域网流量统计", "chart", "推荐"],
+  "luci-app-adblock": ["广告过滤 (Adblock)", "shield", "网络代理"],
+  "luci-app-smartdns": ["SmartDNS 分流解析", "zap", "网络代理"],
+  "luci-app-samba4": ["Samba4 文件共享", "drive", "存储与容器"],
+  "luci-app-attendedsysupgrade": ["在线升级客户端", "sync", "推荐"],
+  "luci-app-dockerman": ["Docker 容器管理", "box", "存储与容器"],
+  "luci-app-wol": ["网络唤醒 (WoL)", "zap", "内网穿透"],
+  "luci-app-statistics": ["系统监控统计", "chart", "推荐"],
+  "luci-app-watchcat": ["网络断线看门狗", "shield", "推荐"],
+  "luci-app-opkg": ["软件包管理界面", "box", "推荐"],
+  "dnsmasq-full": ["完整版 Dnsmasq（支持 ipset/nftset）", "network", "网络代理"],
+  "luci-app-homeproxy": ["HomeProxy 代理", "shield", "网络代理"],
+  "luci-app-passwall": ["PassWall 代理", "shield", "网络代理"],
+  "luci-app-openclash": ["OpenClash 代理", "shield", "网络代理"],
+  "luci-app-adguardhome": ["AdGuardHome 去广告", "shield", "网络代理"],
+  "sing-box": ["sing-box 代理核心", "zap", "网络代理"],
+  "kmod-nft-tproxy": ["nftables 透明代理模块", "cpu", "网络代理"],
+  "kmod-tun": ["TUN 虚拟网卡驱动", "cpu", "网络代理"],
+  "luci-app-frpc": ["FRP 内网穿透客户端", "network", "内网穿透"],
+  "luci-app-frps": ["FRP 内网穿透服务端", "network", "内网穿透"],
+  "luci-app-zerotier": ["ZeroTier 异地组网", "globe", "内网穿透"],
+  zerotier: ["ZeroTier 核心服务", "globe", "内网穿透"],
+  tailscale: ["Tailscale 异地组网", "globe", "内网穿透"],
+  "wireguard-tools": ["WireGuard 工具", "lock", "内网穿透"],
+  "luci-proto-wireguard": ["WireGuard LuCI 协议", "lock", "内网穿透"],
+  dockerd: ["Docker 守护进程", "box", "存储与容器"],
+  "docker-compose": ["Docker Compose", "box", "存储与容器"],
+  "luci-app-aria2": ["Aria2 离线下载", "download", "存储与容器"],
+  "luci-app-hd-idle": ["硬盘自动休眠", "drive", "存储与容器"],
+  "block-mount": ["磁盘挂载管理", "drive", "存储与容器"],
+  "kmod-usb-storage-uas": ["USB3 UAS 存储驱动", "cpu", "存储与容器"],
+  "kmod-fs-ext4": ["EXT4 文件系统驱动", "drive", "存储与容器"],
+  "kmod-fs-exfat": ["exFAT 文件系统驱动", "drive", "存储与容器"],
+  "kmod-fs-ntfs3": ["NTFS3 内核驱动", "drive", "存储与容器"],
+  "luci-theme-argon": ["Argon 主题", "panel", "主题汉化"],
+  "luci-theme-material": ["Material 主题", "panel", "主题汉化"],
+  "luci-theme-openwrt-2020": ["OpenWrt 2020 主题", "panel", "主题汉化"],
+  "luci-app-argon-config": ["Argon 主题设置", "sliders", "主题汉化"],
+  "luci-i18n-firewall-zh-cn": ["防火墙简体中文", "translate", "主题汉化"],
+  "luci-i18n-opkg-zh-cn": ["软件包管理简体中文", "translate", "主题汉化"],
 };
+const featuredPicks = new Set([
+  "luci",
+  "luci-i18n-base-zh-cn",
+  "luci-app-ddns",
+  "luci-app-ttyd",
+  "luci-app-upnp",
+  "luci-app-sqm",
+  "luci-app-nlbwmon",
+  "luci-app-adblock",
+  "luci-app-smartdns",
+  "luci-app-samba4",
+  "luci-app-attendedsysupgrade",
+  "luci-app-dockerman",
+  "luci-app-wol",
+  "luci-app-statistics",
+  "luci-app-watchcat",
+  "luci-app-opkg",
+  "dnsmasq-full",
+  "luci-theme-argon",
+]);
 async function json(url, refresh = false) {
-  const res = await fetch(url, {
-    cache: refresh ? "reload" : "default",
-    credentials: "omit",
-    signal: AbortSignal.timeout(25000),
-  });
-  if (!res.ok)
-    throw Error(`官方目录响应 ${res.status}（${new URL(url).hostname}）`);
-  return res.json();
+  const fetchViaProxy = async () => {
+    const res = await fetch("./api/catalog?url=" + encodeURIComponent(url), {
+      cache: "no-store",
+      signal: AbortSignal.timeout(28000),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw Error(err.error || `目录代理响应 ${res.status}`);
+    }
+    return res.json();
+  };
+  if (panel?.useCatalogProxy()) return fetchViaProxy();
+  try {
+    const res = await fetch(url, {
+      cache: refresh ? "reload" : "default",
+      credentials: "omit",
+      signal: AbortSignal.timeout(25000),
+    });
+    if (!res.ok)
+      throw Error(`官方目录响应 ${res.status}（${new URL(url).hostname}）`);
+    return res.json();
+  } catch (err) {
+    if (panel?.canCatalogProxy()) return fetchViaProxy();
+    throw err;
+  }
 }
 function status(message, ok = false) {
   text("status", message);
@@ -188,6 +270,7 @@ function reset() {
   panel?.syncMode();
   selected = new Set();
   available = new Set();
+  extraFiles = [];
   loading = false;
   partial = false;
   category = "推荐";
@@ -195,23 +278,28 @@ function reset() {
   $("packageQuery").value = "";
   $("packageName").value = "";
   $("size").value = "";
+  $("customScript").value = "";
   $("fs").innerHTML = option("", "设备默认");
   $("error").hidden = true;
+  $("conflictBar").hidden = true;
   text("meta", "");
   text("queue", "");
   for (const id of [
     "build",
     "base",
     "download",
+    "savePreset",
     "packageQuery",
     "packageName",
     "fs",
     "size",
     "host",
     "ip",
+    "customScript",
   ])
     $(id).disabled = true;
   $("manual").querySelector("button").disabled = true;
+  renderExtraFiles();
   text("model", "搜索品牌、型号或目标平台");
   text("selected", "等待选择设备");
   text("osTag", providers[os]);
@@ -388,7 +476,14 @@ async function choose(d, refresh = false) {
         )
         .map((f) => option(f))
         .join("");
-    for (const id of ["build", "base", "fs", "packageQuery", "packageName"])
+    for (const id of [
+      "build",
+      "base",
+      "savePreset",
+      "fs",
+      "packageQuery",
+      "packageName",
+    ])
       $(id).disabled = false;
     $("manual").querySelector("button").disabled = false;
     $("download").disabled = !device.images.length;
@@ -427,13 +522,14 @@ function syncOptions() {
   $("size").disabled = !max && !$("size").value;
   $("size").max = String(max || 0);
   $("size").placeholder = max ? "默认 · 最高 " + max + " MB" : "不支持调整";
-  for (const id of ["host", "ip"])
+  for (const id of ["host", "ip", "customScript"])
     $(id).disabled = !local && !srv.allow_defaults && !$(id).value;
+  $("extraFilesBox").hidden = !local;
   text(
     "optionsNote",
     local
-      ? "网络设置只发送到你的 w-ui 服务器。路由器密码请在本地配置页单独处理。"
-      : "网络设置将随请求提交给官方构建服务。密码请在本地配置页单独处理。",
+      ? "网络设置、自定义脚本和注入文件只发送到你的 w-ui 服务器。路由器密码请在本地配置页单独处理。"
+      : "网络设置和自定义脚本将随请求提交给官方构建服务。密码请在本地配置页单独处理。",
   );
 }
 
@@ -444,18 +540,24 @@ function localRequest(preload = false) {
   const host = $("host").value.trim(),
     ip = $("ip").value.trim(),
     filesystem = $("fs").value,
-    size = $("size").value;
+    size = $("size").value,
+    custom_script = $("customScript").value.trim();
   buildRequest({
     version,
     device,
     packages: selected,
-    server: { allow_defaults: true, max_custom_rootfs_size_mb: 4096 },
+    server: {
+      allow_defaults: true,
+      max_custom_rootfs_size_mb: 4096,
+      max_defaults_length: 16384,
+    },
     host,
     ip,
     filesystem,
     size,
+    custom_script,
   });
-  return {
+  const req = {
     ...p,
     packages: [...selected].sort(),
     host,
@@ -463,6 +565,9 @@ function localRequest(preload = false) {
     filesystem,
     size: Number(size),
   };
+  if (custom_script) req.custom_script = custom_script;
+  if (extraFiles.length) req.extra_files = extraFiles.map(({ path, content }) => ({ path, content }));
+  return req;
 }
 
 async function restoreOfficial(req) {
@@ -472,10 +577,13 @@ async function restoreOfficial(req) {
   if (os !== req.os || version !== req.version || device?.key !== key)
     throw Error("官方目录未找到原设备或版本，请检查构建记录中的参数");
   selected = new Set(req.packages);
-  $("host").value = req.host;
-  $("ip").value = req.ip;
+  $("host").value = req.host || "";
+  $("ip").value = req.ip || "";
   $("size").value = req.size || "";
-  $("fs").value = req.filesystem;
+  $("fs").value = req.filesystem || "";
+  $("customScript").value = req.custom_script || "";
+  extraFiles = Array.isArray(req.extra_files) ? [...req.extra_files] : [];
+  renderExtraFiles();
   updatePkgs();
   if (req.filesystem && $("fs").value !== req.filesystem)
     throw Error("官方目录不再支持原文件系统，请手动选择");
@@ -484,18 +592,118 @@ async function restoreOfficial(req) {
   $("build").click();
 }
 
+function renderExtraFiles() {
+  const el = $("extraFilesList");
+  if (!el) return;
+  el.innerHTML =
+    extraFiles
+      .map(
+        (f, i) => `<div class="extra-file-row"><code>${esc(f.path)}</code>
+        <span class="dim">${new TextEncoder().encode(f.content).length} B</span>
+        <button type="button" class="plain" data-del-file="${i}" aria-label="删除文件">${icon("trash")}</button></div>`,
+      )
+      .join("") || '<div class="dim" style="margin-top:6px">暂未添加自定义注入文件</div>';
+}
+$("extraFilesList").onclick = (e) => {
+  const btn = e.target.closest("[data-del-file]");
+  if (!btn) return;
+  extraFiles.splice(Number(btn.dataset.delFile), 1);
+  renderExtraFiles();
+};
+click("addExtraFile", () => {
+  if (extraFiles.length >= 16) return toast("最多只能注入 16 个文件");
+  modal(
+    "添加注入文件（仅本地构建）",
+    `<form id="extraFileForm">
+      <p>文件会打包到固件的指定路径中，仅支持纯文本，路径须位于 /etc、/root、/usr/share 或 /www 下。</p>
+      <label for="efPath">目标路径</label>
+      <input id="efPath" placeholder="/etc/banner" required />
+      <label for="efContent">文件内容</label>
+      <textarea id="efContent" rows="6" placeholder="输入纯文本配置内容" required></textarea>
+      <p role="alert" id="efErr"></p>
+      <button type="submit" class="primary block">添加文件</button>
+    </form>`,
+  );
+  $("efPath").focus();
+  $("extraFileForm").onsubmit = (e) => {
+    e.preventDefault();
+    try {
+      const f = validateExtraFile($("efPath").value.trim(), $("efContent").value);
+      if (extraFiles.some((x) => x.path === f.path))
+        throw Error("该路径已存在，请先删除旧条目");
+      const total =
+        extraFiles.reduce(
+          (n, x) => n + new TextEncoder().encode(x.content).length,
+          0,
+        ) + f.size;
+      if (total > 256 * 1024) throw Error("所有注入文件总大小不能超过 256 KiB");
+      extraFiles.push({ path: f.path, content: f.content });
+      renderExtraFiles();
+      close();
+      toast("已添加注入文件 " + f.path);
+    } catch (err) {
+      text("efErr", err.message);
+    }
+  };
+});
+$("quickUci").onclick = (e) => {
+  const kind = e.target.closest("[data-uci]")?.dataset.uci;
+  if (!kind || $("customScript").disabled) return;
+  const snippets = {
+    tz: "uci set system.@system[0].zonename='Asia/Shanghai'\nuci set system.@system[0].timezone='CST-8'\nuci commit system",
+    noipv6:
+      "uci set dhcp.lan.dhcpv6='disabled'\nuci set dhcp.lan.ra='disabled'\nuci commit dhcp",
+    ssh: "uci set dropbear.@dropbear[0].Port='2222'\nuci commit dropbear",
+    zh: "uci set luci.main.lang='zh_cn'\nuci commit luci",
+  };
+  const snippet = snippets[kind];
+  if (!snippet) return;
+  const cur = $("customScript").value.trim();
+  if (!cur.includes(snippet)) {
+    $("customScript").value = cur ? cur + "\n" + snippet : snippet;
+  }
+  $("customScript").focus();
+};
+
+function renderConflicts() {
+  const bar = $("conflictBar");
+  const conflicts = device ? detectConflicts(selected, device.base) : [];
+  if (!conflicts.length) {
+    bar.hidden = true;
+    bar.innerHTML = "";
+    return;
+  }
+  const desc = conflicts
+    .map((c) => `${c.selected} 与默认包 ${c.conflict} 冲突`)
+    .join("；");
+  bar.hidden = false;
+  bar.innerHTML = `<span>检测到软件包冲突：${esc(desc)}</span>
+    <button type="button" class="outline" id="fixConflicts">一键排除冲突默认包</button>`;
+  click("fixConflicts", () => {
+    for (const c of conflicts) selected.add("-" + c.conflict);
+    updatePkgs();
+    toast("已自动排除冲突默认包");
+  });
+}
+
 function summarize() {
   text("fOut", $("fs").value || "设备默认");
   text("sOut", $("size").value ? $("size").value + " MB" : "设备默认");
-  text("extraCount", `选装软件包 · ${selected.size}`);
+  const addedCount = [...selected].filter((p) => !p.startsWith("-")).length;
+  const removedCount = selected.size - addedCount;
+  text(
+    "extraCount",
+    `选装软件包 · ${addedCount}` + (removedCount ? ` / 排除 ${removedCount}` : ""),
+  );
   $("clear").hidden = !selected.size;
   $("chosen").innerHTML =
     [...selected]
-      .map(
-        (p) =>
-          `<button class="chip" data-remove="${esc(p)}" title="移除 ${esc(p)}">${esc(p)}${icon("close")}</button>`,
-      )
+      .map((p) => {
+        const rem = p.startsWith("-");
+        return `<button class="chip${rem ? " remove" : ""}" data-remove="${esc(p)}" title="移除 ${esc(p)}">${rem ? "排除 " + esc(p.slice(1)) : esc(p)}${icon("close")}</button>`;
+      })
       .join("") || '<span class="dim">保留设备默认配置</span>';
+  renderConflicts();
 }
 $("fs").onchange = $("size").oninput = summarize;
 function renderPackages() {
@@ -506,12 +714,18 @@ function renderPackages() {
     )
     .join("");
   const q = $("packageQuery").value.toLowerCase().trim();
-  let names =
-    category === "已选"
-      ? [...selected]
-      : category === "推荐"
-        ? Object.keys(picks).filter((p) => available.has(p))
-        : [...available].sort();
+  let names;
+  if (category === "已选") {
+    names = [...selected];
+  } else if (category === "推荐") {
+    names = [...featuredPicks].filter((p) => available.has(p));
+  } else if (["网络代理", "内网穿透", "存储与容器", "主题汉化"].includes(category)) {
+    names = Object.entries(picks)
+      .filter(([p, meta]) => meta[2] === category && available.has(p))
+      .map(([p]) => p);
+  } else {
+    names = [...available].sort();
+  }
   names = names.filter(
     (p) =>
       (category !== "驱动" || p.startsWith("kmod-")) &&
@@ -522,11 +736,11 @@ function renderPackages() {
     names
       .slice(0, limit)
       .map((p) => {
-        const [name, symbol] = picks[p] || [
-          p,
-          p.startsWith("kmod-") ? "cpu" : "box",
-        ];
-        return `<button class="pkg" data-pkg="${esc(p)}" aria-pressed="${selected.has(p)}"><span class="symbol">${icon(symbol)}</span><span class="copy"><b>${esc(name)}</b><small>${esc(name === p ? (available.has(p) ? "官方索引" : "手动选装") : p)}</small></span><span class="tick">${icon("check")}</span></button>`;
+        const rem = p.startsWith("-");
+        const [name, symbol] = rem
+          ? ["排除默认包 · " + p.slice(1), "close"]
+          : picks[p] || [p, p.startsWith("kmod-") ? "cpu" : "box"];
+        return `<button class="pkg" data-pkg="${esc(p)}" aria-pressed="${selected.has(p)}"><span class="symbol">${icon(symbol)}</span><span class="copy"><b>${esc(name)}</b><small>${esc(rem ? p : name === p ? (available.has(p) ? "官方索引" : "手动选装") : p)}</small></span><span class="tick">${icon("check")}</span></button>`;
       })
       .join("") ||
     empty(
@@ -563,7 +777,20 @@ $("packageQuery").oninput = () => {
 $("packageList").onclick = (e) => {
   const name = e.target.closest("[data-pkg]")?.dataset.pkg;
   if (name) {
-    if (!selected.delete(name)) selected.add(name);
+    if (!selected.delete(name)) {
+      selected.add(name);
+      if ($("autoI18n")?.checked && !name.startsWith("-")) {
+        const i18n =
+          name === "luci"
+            ? "luci-i18n-base-zh-cn"
+            : name.startsWith("luci-app-")
+              ? "luci-i18n-" + name.slice(9) + "-zh-cn"
+              : "";
+        if (i18n && available.has(i18n) && !device?.base.includes(i18n)) {
+          selected.add(i18n);
+        }
+      }
+    }
     updatePkgs();
   }
 };
@@ -588,12 +815,19 @@ $("manual").onsubmit = (e) => {
   const raw = $("packageName").value.trim();
   if (!raw) return;
   const names = raw.split(/\s+/);
-  if (!names.every(validPkg))
-    return toast("请用空格分隔有效包名，不能移除设备默认包");
+  if (!names.every((n) => validPkg(n, true)))
+    return toast("请用空格分隔有效包名（支持 -包名 排除默认包，不可移除核心系统包）");
   let added = 0;
   names.forEach((name) => {
-    if (!device.base.includes(name)) {
+    if (name.startsWith("-")) {
+      selected.delete(name.slice(1));
       selected.add(name);
+      added++;
+    } else if (!device.base.includes(name)) {
+      selected.delete("-" + name);
+      selected.add(name);
+      added++;
+    } else if (selected.delete("-" + name)) {
       added++;
     }
   });
@@ -603,22 +837,216 @@ $("manual").onsubmit = (e) => {
   category = "已选";
   updatePkgs();
 };
-click("base", () =>
+click("base", () => {
+  const renderBaseList = (q = "") => {
+    const query = q.trim().toLowerCase();
+    const list = device.base.filter((p) => !query || p.toLowerCase().includes(query));
+    $("baseList").innerHTML =
+      list
+        .map((p) => {
+          const locked = PROTECTED_PACKAGES.has(p);
+          const excluded = selected.has("-" + p);
+          return `<div class="base-item"><code>${esc(p)}</code>${
+            locked
+              ? '<span class="dim">核心保护</span>'
+              : `<button type="button" class="outline" data-toggle-base="${esc(p)}">${excluded ? "已排除 · 恢复" : "排除"}</button>`
+          }</div>`;
+        })
+        .join("") || empty("无匹配的默认包");
+  };
   modal(
-    `设备默认包 · ${device.base.length}`,
-    `<p>保留系统基础包和设备驱动。选装包会追加到此列表。</p><pre>${esc(device.base.join("\n"))}</pre>`,
-  ),
-);
+    `管理设备默认包 · ${device.base.length}`,
+    `<p>默认保留设备基础包和驱动。可排除非核心冲突包（如 dnsmasq / wpad-basic-*），核心系统包不可移除。</p>
+    <div class="search">${icon("search")}<input type="search" id="baseFilter" placeholder="筛选默认包名称" /></div>
+    <div class="items" id="baseList"></div>`,
+  );
+  renderBaseList();
+  $("baseFilter").oninput = (e) => renderBaseList(e.target.value);
+  $("baseList").onclick = (e) => {
+    const pkg = e.target.closest("[data-toggle-base]")?.dataset.toggleBase;
+    if (!pkg) return;
+    const key = "-" + pkg;
+    if (!selected.delete(key)) selected.add(key);
+    updatePkgs();
+    renderBaseList($("baseFilter").value);
+  };
+});
+
+// Preset templates (save, apply with version-diff check, export/import JSON)
+function getPresets() {
+  const list = read("presets", []);
+  return Array.isArray(list) ? list : [];
+}
+function savePresets(list) {
+  save("presets", list.slice(0, 40));
+}
+click("savePreset", () => {
+  if (!device) return;
+  modal(
+    "保存当前配置方案",
+    `<form id="presetForm">
+      <p>保存当前机型、选装/排除软件包、网络设置及自定义脚本，便于后续跨版本复用。</p>
+      <label for="presetName">方案名称</label>
+      <input id="presetName" maxlength="60" value="${esc(device.label + " · " + version)}" required />
+      <button type="submit" class="primary block">保存方案</button>
+    </form>`,
+  );
+  $("presetName").focus();
+  $("presetName").select();
+  $("presetForm").onsubmit = (e) => {
+    e.preventDefault();
+    const name = $("presetName").value.trim();
+    if (!name) return;
+    const list = getPresets();
+    list.unshift({
+      id: String(Date.now()) + Math.random().toString(36).slice(2, 6),
+      name,
+      os,
+      version,
+      target: device.target,
+      profile: device.id,
+      label: device.label,
+      packages: [...selected].sort(),
+      host: $("host").value.trim(),
+      ip: $("ip").value.trim(),
+      filesystem: $("fs").value,
+      size: $("size").value,
+      custom_script: $("customScript").value.trim(),
+      extra_files: extraFiles.map(({ path, content }) => ({ path, content })),
+      savedAt: Date.now(),
+    });
+    savePresets(list);
+    close();
+    toast("方案已保存：" + name);
+  };
+});
+function applyPresetToCurrent(p) {
+  const missing = [];
+  selected = new Set();
+  for (const pkg of p.packages || []) {
+    if (!validPkg(pkg, true)) continue;
+    if (pkg.startsWith("-")) {
+      selected.add(pkg);
+    } else if (device && device.base.includes(pkg)) {
+      continue;
+    } else {
+      selected.add(pkg);
+      if (available.size && !available.has(pkg)) missing.push(pkg);
+    }
+  }
+  $("host").value = p.host || "";
+  $("ip").value = p.ip || "";
+  $("size").value = p.size || "";
+  if (p.filesystem) $("fs").value = p.filesystem;
+  $("customScript").value = p.custom_script || "";
+  extraFiles = Array.isArray(p.extra_files) ? [...p.extra_files] : [];
+  renderExtraFiles();
+  updatePkgs();
+  if (missing.length) {
+    toast(
+      `方案已应用，但有 ${missing.length} 个包在当前版本索引中未找到：${missing.slice(0, 4).join(", ")}${missing.length > 4 ? "…" : ""}`,
+    );
+  } else {
+    toast("已应用方案：" + p.name);
+  }
+}
+function openPresetsModal() {
+  const list = getPresets();
+  modal(
+    `配置方案模板 · ${list.length}`,
+    `<div class="actions" style="margin-bottom:12px;flex-wrap:wrap">
+      <button type="button" class="outline" id="exportPresets">${icon("download")}导出 JSON</button>
+      <button type="button" class="outline" id="importPresetsBtn">导入 JSON</button>
+      <input type="file" id="importPresetsFile" accept="application/json,.json" hidden />
+    </div>
+    <div id="presetList">${
+      list
+        .map(
+          (p, i) => `<div class="preset-row">
+        <div class="copy"><b>${esc(p.name)}</b>
+        <small>${esc(providers[p.os] || p.os)} ${esc(p.version)} · ${esc(p.target)} · ${(p.packages || []).length} 个包</small></div>
+        <div class="actions">
+          <button type="button" class="primary" data-preset-apply="${i}" ${!device ? "disabled" : ""}>套用到当前</button>
+          <button type="button" class="outline" data-preset-full="${i}">完整还原</button>
+          <button type="button" class="plain" data-preset-del="${i}" aria-label="删除方案">${icon("trash")}</button>
+        </div></div>`,
+        )
+        .join("") || empty("暂无保存的方案，选好插件后点击「保存方案」即可创建")
+    }</div>`,
+  );
+  click("exportPresets", () => {
+    const cur = getPresets();
+    if (!cur.length) return toast("暂无可导出的方案");
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(
+      new Blob([JSON.stringify(cur, null, 2)], { type: "application/json" }),
+    );
+    link.download = "w-ui-presets.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+  });
+  click("importPresetsBtn", () => $("importPresetsFile").click());
+  $("importPresetsFile").onchange = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      if (!Array.isArray(parsed)) throw Error("需要 JSON 数组格式");
+      const valid = parsed.filter(
+        (x) =>
+          x &&
+          typeof x.name === "string" &&
+          Object.hasOwn(providers, x.os) &&
+          Array.isArray(x.packages),
+      );
+      if (!valid.length) throw Error("未找到有效的配置方案");
+      savePresets([...valid, ...getPresets()]);
+      openPresetsModal();
+      toast(`已导入 ${valid.length} 个方案`);
+    } catch (err) {
+      toast("导入失败：" + err.message);
+    }
+  };
+  $("presetList").onclick = async (e) => {
+    const cur = getPresets();
+    const applyIdx = e.target.closest("[data-preset-apply]")?.dataset.presetApply;
+    if (applyIdx != null) {
+      const p = cur[Number(applyIdx)];
+      close();
+      applyPresetToCurrent(p);
+      return;
+    }
+    const fullIdx = e.target.closest("[data-preset-full]")?.dataset.presetFull;
+    if (fullIdx != null) {
+      const p = cur[Number(fullIdx)];
+      close();
+      try {
+        await load(p.os, p.version, p.target + ":" + p.profile);
+        applyPresetToCurrent(p);
+      } catch (err) {
+        toast("还原失败：" + err.message);
+      }
+      return;
+    }
+    const delIdx = e.target.closest("[data-preset-del]")?.dataset.presetDel;
+    if (delIdx != null) {
+      cur.splice(Number(delIdx), 1);
+      savePresets(cur);
+      openPresetsModal();
+    }
+  };
+}
+click("managePresets", openPresetsModal);
 
 function downloadList(title, items, custom) {
   modal(
     title,
     `<p>${custom ? "以下是本次构建返回的镜像。" : "官方预编译镜像，不含本页的选装包和定制设置。"}请核对硬件版本、启动方式及安装说明。</p>` +
       (items
-        .map(
-          (i, index) =>
-            `<div class="file"><div><b>${esc(i.type)} · ${esc(i.filesystem || "默认")}${i.size ? ` · ${(i.size / 1048576).toFixed(1)} MB` : ""}</b><div class="dim">${esc(i.name)}</div>${i.sha256 ? `<button class="link" data-hash="${index}">${icon("copy")}复制 SHA-256</button><details><summary>查看校验值</summary><code>${i.sha256}</code></details>` : ""}</div><a class="outline" target="_blank" rel="noopener noreferrer" href="${esc(i.url)}">${icon("download")}下载</a></div>`,
-        )
+        .map((i, index) => {
+          const purpose = i.purpose || imagePurpose(i.name, i.type);
+          return `<div class="file"><div><b>${esc(i.type)} · ${esc(i.filesystem || "默认")}${i.size ? ` · ${(i.size / 1048576).toFixed(1)} MB` : ""}${purpose ? `<span class="purpose">${esc(purpose)}</span>` : ""}</b><div class="dim">${esc(i.name)}</div>${i.sha256 ? `<button class="link" data-hash="${index}">${icon("copy")}复制 SHA-256</button><details><summary>查看校验值</summary><code>${i.sha256}</code></details>` : ""}</div><a class="outline" target="_blank" rel="noopener noreferrer" href="${esc(i.url)}">${icon("download")}下载</a></div>`;
+        })
         .join("") || empty("没有可用的下载文件")),
   );
   all("[data-hash]").forEach(
@@ -883,6 +1311,7 @@ click("build", () => {
       ip: $("ip").value.trim(),
       size: $("size").value,
       filesystem: $("fs").value,
+      custom_script: $("customScript").value.trim(),
     });
     const j = {
       os,

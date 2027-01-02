@@ -117,8 +117,135 @@ export function feeds(release, p) {
     );
   return paths;
 }
-export const validPkg = (s) =>
-  typeof s === "string" && /^[a-zA-Z0-9_][\w.,+-]*$/.test(s);
+export const PROTECTED_PACKAGES = new Set([
+  "busybox",
+  "base-files",
+  "libc",
+  "libgcc1",
+  "kernel",
+  "procd",
+  "ubox",
+  "ubus",
+  "uci",
+  "netifd",
+  "opkg",
+  "apk-mbedtls",
+  "apk-openssl",
+  "fstools",
+  "mtd",
+  "dropbear",
+]);
+export const PACKAGE_CONFLICTS = [
+  { pkg: "dnsmasq-full", conflicts: ["dnsmasq"] },
+  {
+    pkg: "wpad-openssl",
+    conflicts: [
+      "wpad-basic-mbedtls",
+      "wpad-basic-wolfssl",
+      "wpad-basic-openssl",
+      "wpad-basic",
+      "wpad-mini",
+    ],
+  },
+  {
+    pkg: "wpad-wolfssl",
+    conflicts: [
+      "wpad-basic-mbedtls",
+      "wpad-basic-wolfssl",
+      "wpad-basic-openssl",
+      "wpad-basic",
+      "wpad-mini",
+    ],
+  },
+  {
+    pkg: "wpad-mbedtls",
+    conflicts: [
+      "wpad-basic-mbedtls",
+      "wpad-basic-wolfssl",
+      "wpad-basic-openssl",
+      "wpad-basic",
+      "wpad-mini",
+    ],
+  },
+  {
+    pkg: "wpad-mesh-openssl",
+    conflicts: [
+      "wpad-basic-mbedtls",
+      "wpad-basic-wolfssl",
+      "wpad-basic-openssl",
+      "wpad-basic",
+      "wpad-mini",
+    ],
+  },
+  {
+    pkg: "wpad-mesh-wolfssl",
+    conflicts: [
+      "wpad-basic-mbedtls",
+      "wpad-basic-wolfssl",
+      "wpad-basic-openssl",
+      "wpad-basic",
+      "wpad-mini",
+    ],
+  },
+  {
+    pkg: "wpad-mesh-mbedtls",
+    conflicts: [
+      "wpad-basic-mbedtls",
+      "wpad-basic-wolfssl",
+      "wpad-basic-openssl",
+      "wpad-basic",
+      "wpad-mini",
+    ],
+  },
+  { pkg: "odhcpd", conflicts: ["odhcpd-ipv6only"] },
+];
+export function detectConflicts(selected, base) {
+  const sel = new Set(selected);
+  const baseSet = new Set(base || []);
+  const out = [];
+  for (const rule of PACKAGE_CONFLICTS) {
+    if (!sel.has(rule.pkg)) continue;
+    for (const c of rule.conflicts) {
+      if (baseSet.has(c) && !sel.has("-" + c)) {
+        out.push({ selected: rule.pkg, conflict: c });
+      }
+    }
+  }
+  return out;
+}
+export function imagePurpose(name, type = "") {
+  const t = (String(type) + " " + String(name)).toLowerCase();
+  if (t.includes("combined-efi")) return "x86 UEFI 完整盘镜像";
+  if (t.includes("combined")) return "x86 BIOS 完整盘镜像";
+  if (t.includes("sysupgrade")) return "升级刷机（保留/覆盖现有系统）";
+  if (t.includes("factory")) return "首次刷机（原厂固件转刷）";
+  if (t.includes("initramfs")) return "内存临时启动（排障/过渡）";
+  if (t.includes("rootfs")) return "仅根文件系统（容器/特殊引导）";
+  return "";
+}
+export function validateExtraFile(path, content) {
+  if (
+    typeof path !== "string" ||
+    !/^\/(?:etc|root|usr\/share|www)(?:\/[A-Za-z0-9._-]+)+$/.test(path) ||
+    path.split("/").includes("..")
+  )
+    throw Error("文件路径须位于 /etc、/root、/usr/share 或 /www 下，不能包含 ..");
+  if (typeof content !== "string" || content.includes("\0"))
+    throw Error("文件内容须为纯文本且不能包含空字符");
+  const size = new TextEncoder().encode(content).length;
+  if (size > 64 * 1024) throw Error("单个注入文件不能超过 64 KiB");
+  return { path, content: content.replaceAll("\r\n", "\n"), size };
+}
+export const validPkg = (s, allowRemove = false) => {
+  if (typeof s !== "string") return false;
+  if (allowRemove && s.startsWith("-")) {
+    const bare = s.slice(1);
+    return (
+      /^[a-zA-Z0-9_][\w.,+-]*$/.test(bare) && !PROTECTED_PACKAGES.has(bare)
+    );
+  }
+  return /^[a-zA-Z0-9_][\w.,+-]*$/.test(s);
+};
 export function buildRequest({
   version,
   device,
@@ -127,6 +254,7 @@ export function buildRequest({
   ip,
   size,
   filesystem,
+  custom_script = "",
   server,
 }) {
   if (!safe(version) || !device || !targetOK(device.target) || !safe(device.id))
@@ -137,9 +265,10 @@ export function buildRequest({
     profile: device.id,
     packages: [...new Set(packages)].sort(),
     diff_packages: false,
-    client: "w-ui/1.2.2",
+    client: "w-ui/1.3.0",
   };
-  if (req.packages.some((p) => !validPkg(p))) throw Error("请检查软件包名称");
+  if (req.packages.some((p) => !validPkg(p, true)))
+    throw Error("请检查软件包名称（不可移除核心系统包）");
   if (size) {
     const max = server.max_custom_rootfs_size_mb;
     if (!max || !/^\d+$/.test(size) || Number(size) < 1 || Number(size) > max)
@@ -176,10 +305,22 @@ export function buildRequest({
       throw Error("请输入私有网段内的有效 LAN 主机地址");
     lines.push(`uci set network.lan.ipaddr='${ip}'`, "uci commit network");
   }
+  if (custom_script) {
+    if (typeof custom_script !== "string" || custom_script.includes("\0"))
+      throw Error("自定义启动脚本包含非法字符");
+    const cleaned = custom_script.replaceAll("\r\n", "\n").trim();
+    if (cleaned) lines.push(cleaned);
+  }
   if (lines.length) {
     if (!server.allow_defaults) throw Error("当前构建服务未开放首次启动设置");
-    req.defaults = lines.concat("exit 0", "").join("\n");
-    if (req.defaults.length > server.max_defaults_length)
+    const scriptText = lines.join("\n");
+    req.defaults = /\bexit\s+\d+\s*$/m.test(scriptText)
+      ? scriptText + "\n"
+      : scriptText + "\nexit 0\n";
+    if (
+      server.max_defaults_length &&
+      req.defaults.length > server.max_defaults_length
+    )
       throw Error("超出官方脚本长度限制");
   }
   return req;
@@ -231,6 +372,7 @@ export function files(os, version, target, images, dir = null) {
       ...i,
       url: base + "/" + encodeURIComponent(i.name),
       sha256: /^[\da-f]{64}$/i.test(i.sha256) ? i.sha256 : "",
+      purpose: i.purpose || imagePurpose(i.name, i.type),
     }));
 }
 // Generated only in memory for the local device. No credentials enter the ASU payload.

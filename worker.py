@@ -1,5 +1,6 @@
 """Serialized, persistent ImageBuilder queue. Only the panel can contact the Unix socket."""
 
+import ipaddress
 import json
 import os
 import queue
@@ -12,6 +13,9 @@ import struct
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -19,8 +23,109 @@ import imagebuilder as ib
 
 SOCKET = "/run/w-ui-builder/control"
 WEB_RUNTIME = Path("/run/w-ui-web")
+IPC_GROUP = "w-ui-ipc"
 JOB = re.compile(r"[0-9a-f]{32}")
 LOG_LIMIT = 64 * 1024
+IPC_SEMAPHORE = threading.BoundedSemaphore(32)
+DEFAULT_SETTINGS = {
+    "mirror_openwrt": "",
+    "mirror_immortalwrt": "",
+    "proxy": "",
+    "catalog_proxy": False,
+    "verify_gpg": False,
+    "webhook_url": "",
+    "keep_jobs": 0,
+    "keep_days": 0,
+}
+
+
+def validate_webhook_url(url):
+    url = ib.validate_url(url, allow_http=True)
+    if not url:
+        return ""
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".localhost"):
+        raise ValueError("Webhook 地址不能指向本机回环地址")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+            raise ValueError("Webhook 地址不能指向回环或链路本地地址")
+    except ValueError as exc:
+        if "Webhook" in str(exc):
+            raise
+    return url
+
+
+def validate_settings(data):
+    if not isinstance(data, dict):
+        raise TypeError("设置格式无效")
+    unknown = set(data) - set(DEFAULT_SETTINGS)
+    if unknown:
+        raise ValueError("包含未知设置项：" + ", ".join(sorted(unknown)))
+    out = dict(DEFAULT_SETTINGS)
+    if "mirror_openwrt" in data:
+        out["mirror_openwrt"] = ib.validate_url(data["mirror_openwrt"])
+    if "mirror_immortalwrt" in data:
+        out["mirror_immortalwrt"] = ib.validate_url(data["mirror_immortalwrt"])
+    if "proxy" in data:
+        out["proxy"] = ib.validate_url(
+            data["proxy"], allow_http=True, allow_socks=True
+        )
+    if "catalog_proxy" in data:
+        out["catalog_proxy"] = bool(data["catalog_proxy"])
+    if "verify_gpg" in data:
+        out["verify_gpg"] = bool(data["verify_gpg"])
+    if "webhook_url" in data:
+        out["webhook_url"] = validate_webhook_url(data["webhook_url"])
+    for key, upper in (("keep_jobs", 100), ("keep_days", 3650)):
+        if key in data:
+            val = data[key]
+            if type(val) is not int or not 0 <= val <= upper:
+                raise ValueError(f"{key} 须为 0 至 {upper} 的整数")
+            out[key] = val
+    return out
+
+
+def format_webhook(url, title, message, status):
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    text = f"{title}\n{message}"
+    if "oapi.dingtalk.com" in host:
+        return {"msgtype": "text", "text": {"content": text}}
+    if "open.feishu.cn" in host or "open.larksuite.com" in host:
+        return {"msg_type": "text", "content": {"text": text}}
+    if "qyapi.weixin.qq.com" in host:
+        return {"msgtype": "text", "text": {"content": text}}
+    if "sctapi.ftqq.com" in host:
+        return {"title": title, "desp": message}
+    if "api.day.app" in host:
+        return {"title": title, "body": message}
+    return {
+        "event": "w-ui",
+        "status": status,
+        "title": title,
+        "message": message,
+        "timestamp": now(),
+    }
+
+
+def send_webhook(url, title, message, status, proxy=""):
+    if not url:
+        return
+    payload = json.dumps(
+        format_webhook(url, title, message, status), ensure_ascii=False
+    ).encode("utf8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json; charset=utf-8", "User-Agent": "w-ui"},
+        method="POST",
+    )
+    handlers = []
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    opener = urllib.request.build_opener(*handlers)
+    with opener.open(req, timeout=10) as resp:
+        resp.read(4096)
 
 
 def clean_line(message):
@@ -56,12 +161,20 @@ class Builder:
         self.todo = queue.Queue()
         self.root = root
         self.jobs = {}
+        self.cancels = {}
         self.records = root / "jobs"
         self.files = root / "firmware"
         self.cache = root / "cache"
         self.work = root / "work"
+        self.settings_path = root / "settings.json"
+        self.settings = dict(DEFAULT_SETTINGS)
         for folder in (self.records, self.files, self.cache, self.work):
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if self.settings_path.is_file():
+            try:
+                self.settings = validate_settings(ib.read(self.settings_path))
+            except (OSError, ValueError):
+                self.settings = dict(DEFAULT_SETTINGS)
         for child in self.work.iterdir():
             if (
                 child.is_dir()
@@ -158,7 +271,125 @@ class Builder:
     def active(self):
         return [j for j in self.jobs.values() if j["state"] in ("queued", "running")]
 
+    def get_settings(self):
+        with self.lock:
+            return dict(self.settings)
+
+    def save_settings(self, data):
+        with self.lock:
+            merged = {**self.settings, **(data if isinstance(data, dict) else {})}
+            validated = validate_settings(merged)
+            ib.save(self.settings_path, validated)
+            self.settings = validated
+            return dict(self.settings)
+
+    def cancel(self, ident):
+        with self.lock:
+            item = self.lookup(ident)
+            if item["state"] == "queued":
+                self.log(item, "任务已被用户取消")
+                self.update(
+                    item,
+                    state="cancelled",
+                    stage="已取消",
+                    error="",
+                    finished=now(),
+                    progress=None,
+                )
+                return {"id": ident, "state": "cancelled"}
+            if item["state"] == "running":
+                ev = self.cancels.get(ident)
+                if ev is not None:
+                    ev.set()
+                self.log(item, "收到取消请求，正在中止任务…")
+                return {"id": ident, "state": "cancelling"}
+            raise ValueError("仅可取消排队中或运行中的任务")
+
+    def cleanup(self):
+        with self.lock:
+            keep_jobs = self.settings.get("keep_jobs", 0)
+            keep_days = self.settings.get("keep_days", 0)
+            if not keep_jobs and not keep_days:
+                return {"removed": 0, "freed": 0}
+            cutoff = now() - keep_days * 86400 * 1000 if keep_days else 0
+            completed = sorted(
+                (
+                    j
+                    for j in self.jobs.values()
+                    if j["state"] == "done" and j.get("images")
+                ),
+                key=lambda j: -(j.get("finished") or j["time"]),
+            )
+            to_delete = set()
+            if keep_jobs and len(completed) > keep_jobs:
+                for item in completed[keep_jobs:]:
+                    to_delete.add(item["id"])
+            if cutoff:
+                for item in completed:
+                    if (item.get("finished") or item["time"]) < cutoff:
+                        to_delete.add(item["id"])
+            removed = 0
+            freed = 0
+            for ident in list(to_delete):
+                folder = self.files / ident
+                if folder.exists():
+                    freed += total_size(folder)
+                self.remove(ident)
+                removed += 1
+            return {"removed": removed, "freed": freed}
+
+    def notify_webhook(self, item, status, summary):
+        cfg = self.get_settings()
+        url = cfg.get("webhook_url", "")
+        if not url:
+            return
+        req = item["request"]
+        title = f"[w-ui] {req['os']} {req['version']} {req['profile']} {'构建完成' if status == 'done' else '构建失败'}"
+        proxy = cfg.get("proxy", "")
+
+        def _send():
+            try:
+                send_webhook(url, title, summary, status, proxy=proxy)
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self.log(item, f"Webhook 推送失败 · {clean_line(str(exc))}")
+                except OSError:
+                    pass
+
+        threading.Thread(target=_send, daemon=True).start()
+
+    def test_webhook(self, data):
+        cfg = self.get_settings()
+        url = (
+            validate_webhook_url(data["webhook_url"])
+            if isinstance(data, dict) and "webhook_url" in data
+            else cfg.get("webhook_url", "")
+        )
+        if not url:
+            raise ValueError("请先填写 Webhook 地址")
+        proxy = (
+            ib.validate_url(data["proxy"], allow_http=True, allow_socks=True)
+            if isinstance(data, dict) and "proxy" in data
+            else cfg.get("proxy", "")
+        )
+        try:
+            send_webhook(
+                url,
+                "[w-ui] 通知测试",
+                "这是一条来自 w-ui 固件工作台的测试推送，配置生效。",
+                "test",
+                proxy=proxy,
+            )
+        except Exception as exc:
+            raise ValueError("测试推送失败：" + clean_line(str(exc))) from exc
+        return {"ok": True}
+
     def process(self, item):
+        with self.lock:
+            if item["state"] != "queued":
+                return
+            cancel_event = threading.Event()
+            self.cancels[item["id"]] = cancel_event
         self.update(item, state="running", stage="准备中")
 
         def stage(msg):
@@ -179,6 +410,12 @@ class Builder:
                 self.log(item, message)
 
         try:
+            cfg = self.get_settings()
+            build_kwargs = {}
+            if any(cfg.get(k) for k in ("mirror_openwrt", "mirror_immortalwrt", "proxy", "verify_gpg")):
+                build_kwargs["settings"] = cfg
+            if cancel_event is not None:
+                build_kwargs["cancel"] = cancel_event
             images = ib.build(
                 item["request"],
                 self.cache / item["key"],
@@ -187,6 +424,17 @@ class Builder:
                 stage,
                 item["kind"] == "preload",
                 report,
+                **build_kwargs,
+            )
+        except ib.CancelledError:
+            self.log(item, "任务已取消")
+            self.update(
+                item,
+                state="cancelled",
+                stage="已取消",
+                error="",
+                finished=now(),
+                progress=None,
             )
         except Exception as exc:  # noqa: BLE001 - isolate a failed task from subsequent jobs
             error = clean_line(str(exc))[:3000] or "构建失败"
@@ -197,6 +445,7 @@ class Builder:
                 error=error,
                 finished=now(),
             )
+            self.notify_webhook(item, "failed", f"平台：{item['request']['target']}\n错误：{error[:400]}")
         else:
             self.log(
                 item,
@@ -211,6 +460,25 @@ class Builder:
                 finished=now(),
                 progress=None,
             )
+            if images:
+                lines = [
+                    f"平台：{item['request']['target']}",
+                    f"生成镜像：{len(images)} 个",
+                    *[f"- {img['name']} ({img['sha256'][:12]}…)" for img in images[:5]],
+                ]
+                self.notify_webhook(item, "done", "\n".join(lines))
+                try:
+                    cleaned = self.cleanup()
+                    if cleaned["removed"]:
+                        self.log(
+                            item,
+                            f"自动清理策略已移除 {cleaned['removed']} 条旧固件记录",
+                        )
+                except OSError as exc:
+                    self.log(item, f"自动清理旧固件失败 · {clean_line(str(exc))}")
+        finally:
+            with self.lock:
+                self.cancels.pop(item["id"], None)
 
     def loop(self):
         while True:
@@ -328,10 +596,22 @@ class Builder:
             return self.logs(data.get("id"))
         if action in ("build", "preload"):
             return self.submit(action, data)
+        if action == "cancel":
+            return self.cancel(data.get("id"))
         if action == "clear":
             return self.clear(data.get("key"))
         if action == "delete":
             return self.remove(data.get("id"))
+        if action == "get_settings":
+            return self.get_settings()
+        if action == "save_settings":
+            return self.save_settings(data)
+        if action == "cleanup":
+            return self.cleanup()
+        if action == "webhook_test":
+            return self.test_webhook(data)
+        if action == "system":
+            return ib.diagnostics(self.work)
         raise ValueError("未知操作")
 
 
@@ -342,9 +622,15 @@ class Request(socketserver.StreamRequestHandler):
         self.wfile.write(json.dumps(value, ensure_ascii=False).encode() + b"\n")
 
     def handle(self):
+        if not IPC_SEMAPHORE.acquire(blocking=False):
+            try:
+                self.send({"error": "构建服务繁忙，请稍后重试"})
+            except OSError:
+                pass
+            return
         header_sent = False
         try:
-            query = json.loads(self.rfile.readline(65537))
+            query = json.loads(self.rfile.readline(400 * 1024))
             action, data = query["action"], query["data"]
             if action == "download":
                 image, stream = self.server.builder.download(data["id"], data["index"])
@@ -362,12 +648,15 @@ class Request(socketserver.StreamRequestHandler):
                     self.send({"error": str(exc) or "构建服务请求失败"})
                 except OSError:
                     pass
+        finally:
+            IPC_SEMAPHORE.release()
 
 
 if sys.platform == "linux":
 
     class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         daemon_threads = True
+        request_queue_size = 32
 
         def verify_request(self, request, address):
             # RuntimeDirectory is created by systemd and owned by the panel's DynamicUser.
@@ -387,6 +676,15 @@ if __name__ == "__main__":
     Path(SOCKET).unlink(missing_ok=True)
     with Server(SOCKET, Request) as server:
         server.builder = builder
-        os.chmod(SOCKET, 0o666)
+        mode = 0o666
+        try:
+            import grp
+
+            gid = grp.getgrnam(IPC_GROUP).gr_gid
+            os.chown(SOCKET, -1, gid)
+            mode = 0o660
+        except (ImportError, KeyError, PermissionError, OSError):
+            pass
+        os.chmod(SOCKET, mode)
         threading.Thread(target=builder.loop, daemon=True).start()
         server.serve_forever()

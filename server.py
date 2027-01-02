@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import hmac
+import html
 import ipaddress
 import json
 import os
@@ -13,12 +14,19 @@ import socket
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import imagebuilder as ib
+
+VERSION = "1.3.0"
+REPO_SLUG = "cnet999/w-ui"
 ROOT = Path(__file__).resolve().parent
 PUBLIC = ("/logo.svg", "/style.css")
 MIME = {
@@ -44,9 +52,24 @@ POLICY = (
 )
 TTL = 43200
 FORM_TTL = 1800
-MAX_FORMS = 1024
+MAX_USED_FORMS = 4096
+MAX_CLIENTS = 1024
+MAX_API_BODY = 384 * 1024
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8877
+CATALOG_OFFICIAL_HOSTS = frozenset(
+    {
+        "sysupgrade.openwrt.org",
+        "sysupgrade.immortalwrt.org",
+        "downloads.openwrt.org",
+        "downloads.immortalwrt.org",
+    }
+)
+
+
+def parse_semver(tag):
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)", str(tag).strip())
+    return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
 
 
 def endpoint(host, port, *, ephemeral=False):
@@ -127,31 +150,56 @@ class Panel(ThreadingHTTPServer):
                     raise ValueError("账户文件损坏")
         self.credential = credential
         self.sessions = {}
-        self.forms = {}
-        self.next_try = 0
+        self.used_forms = {}
+        self.form_epoch = 0
+        self.client_limits = {}
+        self._next_try = 0
         self.lock = threading.Lock()
         self.assets = {"/" + name: (ROOT / "site" / name).read_bytes() for name in SITE}
-        self.assets["/index.html"] = self.assets["/index.html"].replace(
-            b"<head>", b'<head><meta name="w-ui-session" content="1">'
+        self.assets["/index.html"] = re.sub(
+            rb'id="verTag">v[^<]+<',
+            f'id="verTag">v{VERSION}<'.encode(),
+            self.assets["/index.html"].replace(
+                b"<head>", b'<head><meta name="w-ui-session" content="1">'
+            ),
         )
         self.login = (ROOT / "login.html").read_bytes()
         host, port = endpoint(host, port, ephemeral=True)
         self.address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
         super().__init__((host, port), Handler)
 
+    @property
+    def next_try(self):
+        return self._next_try
+
+    @next_try.setter
+    def next_try(self, value):
+        self._next_try = value
+        if value == 0:
+            self.client_limits.clear()
+
     def csrf(self, token):
         return hmac.new(self.csrf_key, token.encode(), hashlib.sha256).hexdigest()
+
+    def form_token(self, key):
+        return hmac.new(
+            self.csrf_key,
+            f"form:{self.form_epoch}:{key}".encode(),
+            hashlib.sha256,
+        ).hexdigest()
 
     def session_info(self, token):
         return {
             "username": self.username,
             "csrf": self.csrf(token),
             "preview": not self.worker,
+            "version": VERSION,
         }
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "w-ui/1.2.2"
+    protocol_version = "HTTP/1.1"
+    server_version = f"w-ui/{VERSION}"
     sys_version = ""
     timeout = 10
 
@@ -161,6 +209,8 @@ class Handler(BaseHTTPRequestHandler):
     def reply(
         self, status, body=b"", mime="text/html; charset=utf-8", length=None, **headers
     ):
+        if status >= 400:
+            self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Security-Policy", POLICY)
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -168,6 +218,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(body) if length is None else length))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         for key, value in headers.items():
             self.send_header(key.replace("_", "-"), value)
         self.end_headers()
@@ -195,26 +247,36 @@ class Handler(BaseHTTPRequestHandler):
             + ("; Secure" if https else "")
         )
 
-    def login_page(self, status=200, message=""):
-        # A pre-login cookie binds the hidden form token to this browser.
-        # Expiry order matches insertion order, keeping cleanup bounded.
+    def client_key(self):
+        forwarded = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        if forwarded:
+            try:
+                return str(ipaddress.ip_address(forwarded))
+            except ValueError:
+                pass
+        return self.client_address[0] if self.client_address else "unknown"
+
+    def _valid_form_key(self, key, now):
+        ts_str, sep, nonce = key.partition("_")
+        if not sep or not ts_str.isdecimal() or len(nonce) < 16 or len(key) > 80:
+            return False
+        ts = int(ts_str)
+        return 0 <= now - ts <= FORM_TTL
+
+    def login_page(self, status=200, message="", force_new=False):
+        # Stateless HMAC binding: anonymous GET floods cannot evict real login forms.
         now = time.monotonic()
-        forms = self.server.forms
-        key = self.cookie_value("wui_form")
+        key = "" if force_new else self.cookie_value("wui_form")
         with self.server.lock:
-            while forms:
-                first = next(iter(forms))
-                if forms[first][0] > now:
-                    break
-                del forms[first]
-            if key not in forms:
-                if len(forms) >= MAX_FORMS:
-                    del forms[next(iter(forms))]
-                key = secrets.token_urlsafe(32)
-                forms[key] = (now + FORM_TTL, secrets.token_urlsafe(32))
-            _, token = forms[key]
+            if (
+                not key
+                or not self._valid_form_key(key, now)
+                or key in self.server.used_forms
+            ):
+                key = f"{int(now)}_{secrets.token_urlsafe(18)}"
+            token = self.server.form_token(key)
         content = self.server.login.replace(b"{{csrf}}", token.encode()).replace(
-            b"<!--message-->", message.encode()
+            b"<!--message-->", html.escape(message).encode()
         )
         if self.server.username != "admin":
             content = content.replace(
@@ -240,6 +302,117 @@ class Handler(BaseHTTPRequestHandler):
     def worker_socket(self):
         return socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 
+    def worker_call(self, action, data):
+        with self.worker_socket() as sock:
+            sock.settimeout(20)
+            sock.connect(self.server.worker)
+            payload = json.dumps(
+                {"action": action, "data": data}, ensure_ascii=False
+            ).encode()
+            if len(payload) > MAX_API_BODY + 4096:
+                raise OverflowError("请求过大")
+            sock.sendall(payload + b"\n")
+            with sock.makefile("rb") as stream:
+                return json.loads(stream.readline(32 * 1024 * 1024))
+
+    def _worker_settings(self):
+        if not self.server.worker:
+            return {}
+        try:
+            res = self.worker_call("get_settings", {})
+            return res if isinstance(res, dict) and "error" not in res else {}
+        except (OSError, ValueError, OverflowError):
+            return {}
+
+    def catalog_proxy(self, raw_query):
+        params = parse_qs(raw_query)
+        target = params.get("url", [""])[0].strip()
+        if not target or len(target) > 512:
+            return self.json_reply({"error": "无效的目录地址"}, 400)
+        parsed = urllib.parse.urlsplit(target)
+        if parsed.scheme != "https" or not parsed.hostname:
+            return self.json_reply({"error": "仅允许代理官方 HTTPS 目录地址"}, 400)
+        cfg = self._worker_settings()
+        allowed_hosts = set(CATALOG_OFFICIAL_HOSTS)
+        for key in ("mirror_openwrt", "mirror_immortalwrt"):
+            m = cfg.get(key, "")
+            if m:
+                mh = urllib.parse.urlsplit(m).hostname
+                if mh:
+                    allowed_hosts.add(mh.lower())
+        host = parsed.hostname.lower()
+        if host not in allowed_hosts:
+            return self.json_reply({"error": "不允许代理该域名"}, 403)
+        fetch_url = target
+        for osname in ("openwrt", "immortalwrt"):
+            official = f"https://downloads.{osname}.org"
+            mirror = cfg.get("mirror_" + osname, "")
+            if mirror and target.startswith(official + "/"):
+                fetch_url = mirror.rstrip("/") + target[len(official) :]
+                break
+
+        class StrictCatalogRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                np = urllib.parse.urlsplit(newurl)
+                if np.scheme != "https" or (np.hostname or "").lower() not in allowed_hosts:
+                    raise ValueError("重定向目标不在白名单中")
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        handlers = [StrictCatalogRedirect]
+        proxy = cfg.get("proxy", "")
+        if proxy:
+            handlers.insert(
+                0, urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+            )
+        opener = urllib.request.build_opener(*handlers)
+        req = urllib.request.Request(fetch_url, headers={"User-Agent": f"w-ui/{VERSION}"})
+        try:
+            with opener.open(req, timeout=25) as resp:
+                body = resp.read(24 * 1024 * 1024 + 1)
+                if len(body) > 24 * 1024 * 1024:
+                    return self.json_reply({"error": "目录响应过大"}, 502)
+                self.reply(200, body, "application/json; charset=utf-8")
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            return self.json_reply({"error": f"上游返回 HTTP {exc.code}"}, 502)
+        except (OSError, ValueError) as exc:
+            return self.json_reply({"error": f"服务端获取目录失败：{exc}"}, 502)
+
+    def check_update(self):
+        cfg = self._worker_settings()
+        handlers = []
+        proxy = cfg.get("proxy", "")
+        if proxy:
+            handlers.append(
+                urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+            )
+        opener = urllib.request.build_opener(*handlers)
+        url = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": f"w-ui/{VERSION}",
+            },
+        )
+        try:
+            with opener.open(req, timeout=15) as resp:
+                data = json.loads(resp.read(256 * 1024).decode("utf8"))
+            tag = str(data.get("tag_name", "")).strip()
+            has_update = parse_semver(tag) > parse_semver(VERSION)
+            return self.json_reply(
+                {
+                    "current": VERSION,
+                    "latest": tag or f"v{VERSION}",
+                    "has_update": has_update,
+                    "url": data.get("html_url", f"https://github.com/{REPO_SLUG}/releases"),
+                    "published_at": data.get("published_at", ""),
+                    "upgrade_cmd": f"sudo w-ui upgrade {REPO_SLUG} {tag}" if tag else "",
+                }
+            )
+        except (OSError, ValueError) as exc:
+            return self.json_reply({"error": f"检查更新失败：{exc}"}, 502)
+
     def local(self, action, data):
         if not self.server.worker:
             return self.json_reply(
@@ -253,7 +426,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload = json.dumps(
                     {"action": action, "data": data}, ensure_ascii=False
                 ).encode()
-                if len(payload) > 65535:
+                if len(payload) > MAX_API_BODY + 4096:
                     return self.json_reply({"error": "请求过大"}, 413)
                 sock.sendall(payload + b"\n")
                 with sock.makefile("rb") as stream:
@@ -328,7 +501,9 @@ class Handler(BaseHTTPRequestHandler):
                         500,
                     )
             srv.username, srv.credential = name, credential
-            srv.forms.clear()
+            srv.form_epoch += 1
+            srv.used_forms.clear()
+            srv.client_limits.clear()
             srv.sessions = {new: time.monotonic() + TTL}
             srv.next_try = 0
         self.json_reply(
@@ -347,7 +522,7 @@ class Handler(BaseHTTPRequestHandler):
         ):
             return self.json_reply({"error": "请求校验失败，请刷新页面"}, 403)
         size = self.headers.get("Content-Length", "")
-        if not re.fullmatch(r"[0-9]{1,5}", size) or not 1 <= int(size) <= 60000:
+        if not re.fullmatch(r"[0-9]{1,6}", size) or not 1 <= int(size) <= MAX_API_BODY:
             return self.json_reply({"error": "请求大小不正确"}, 400)
         try:
             data = json.loads(self.rfile.read(int(size)).decode())
@@ -360,13 +535,25 @@ class Handler(BaseHTTPRequestHandler):
             return self.json_reply({"error": "请重新登录"}, 401)
         if self.path == "/api/account":
             return self.change_account(token, data)
-        if self.path in ("/api/build", "/api/preload", "/api/clear", "/api/delete"):
+        if self.path == "/api/settings":
+            return self.local("save_settings", data)
+        if self.path == "/api/webhook-test":
+            return self.local("webhook_test", data)
+        if self.path in (
+            "/api/build",
+            "/api/preload",
+            "/api/cancel",
+            "/api/clear",
+            "/api/delete",
+            "/api/cleanup",
+        ):
             return self.local(self.path[5:], data)
         return self.reply(404)
 
     def do_GET(self):
         try:
-            path = urlsplit(self.path).path
+            parsed = urlsplit(self.path)
+            path = parsed.path
         except ValueError:
             return self.reply(400)
         if path.startswith("/api/"):
@@ -375,10 +562,32 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json_reply({"error": "登录已过期"}, 401)
             if path == "/api/session":
                 return self.json_reply(self.server.session_info(token))
+            if path == "/api/settings":
+                if not self.server.worker:
+                    return self.json_reply({"preview": True})
+                return self.local("get_settings", {})
+            if path == "/api/system":
+                if not self.server.worker:
+                    info = ib.diagnostics()
+                    info["version"] = VERSION
+                    info["preview"] = True
+                    return self.json_reply(info)
+                try:
+                    info = self.worker_call("system", {})
+                    if "error" in info:
+                        return self.json_reply(info, 400)
+                    info["version"] = VERSION
+                    return self.json_reply(info)
+                except (OSError, ValueError, OverflowError):
+                    return self.json_reply(
+                        {"error": "本地构建服务不可用，请检查 sudo w-ui status。"}, 503
+                    )
+            if path == "/api/update-check":
+                return self.check_update()
+            if path == "/api/catalog":
+                return self.catalog_proxy(parsed.query)
             if path == "/api/status":
-                return self.local(
-                    "status", {"cache": urlsplit(self.path).query != "jobs"}
-                )
+                return self.local("status", {"cache": parsed.query != "jobs"})
             match = re.fullmatch(r"/api/log/([a-f0-9]{32})", path)
             if match:
                 return self.local("log", {"id": match[1]})
@@ -438,23 +647,37 @@ class Handler(BaseHTTPRequestHandler):
         now = time.monotonic()
         form_id = self.cookie_value("wui_form")
         submitted = params.get("csrf", [""])[0]
+        client = self.client_key()
         with self.server.lock:
-            expiry, expected = self.server.forms.get(form_id, (0, ""))
+            used = self.server.used_forms
+            while used:
+                first = next(iter(used))
+                if used[first] > now:
+                    break
+                del used[first]
             valid_form = (
-                expiry > now
+                self._valid_form_key(form_id, now)
+                and form_id not in used
                 and submitted.isascii()
-                and hmac.compare_digest(submitted, expected)
+                and hmac.compare_digest(submitted, self.server.form_token(form_id))
             )
-            limited = now < self.server.next_try
+            client_next, fails = self.server.client_limits.get(client, (0, 0))
+            limited = now < self.server.next_try or now < client_next
             if valid_form and not limited:
-                del self.server.forms[form_id]
-                self.server.next_try = now + 1
+                if len(used) >= MAX_USED_FORMS:
+                    del used[next(iter(used))]
+                used[form_id] = int(form_id.partition("_")[0]) + FORM_TTL
+                if len(self.server.client_limits) >= MAX_CLIENTS and client not in self.server.client_limits:
+                    del self.server.client_limits[next(iter(self.server.client_limits))]
+                self.server.client_limits[client] = (now + 1, fails)
         if not valid_form:
             return self.login_page(
-                403, "登录页面已过期，请重新输入密码。请允许 Cookie 并关闭代理缓存。"
+                403,
+                "登录页面已过期，请重新输入密码。请允许 Cookie 并关闭代理缓存。",
+                force_new=True,
             )
         if limited:
-            return self.login_page(429, "请稍后再试")
+            return self.login_page(429, "操作过快，请稍后再试")
         with self.server.lock:
             key = self.server.credential
             username = self.server.username
@@ -462,11 +685,17 @@ class Handler(BaseHTTPRequestHandler):
             password_hash(params.get("password", [""])[0], key[:16]), key[16:]
         )
         if not valid or params.get("username") != [username]:
-            return self.login_page(401, "用户名或密码错误")
+            with self.server.lock:
+                _, prev_fails = self.server.client_limits.get(client, (0, 0))
+                new_fails = min(prev_fails + 1, 6)
+                backoff = min(30, 1 << (new_fails - 1))
+                self.server.client_limits[client] = (time.monotonic() + backoff, new_fails)
+            return self.login_page(401, "用户名或密码错误", force_new=True)
         token = secrets.token_urlsafe(32)
         with self.server.lock:
             if self.server.credential != key or self.server.username != username:
                 return self.reply(401, "登录信息已更新，请重新登录".encode())
+            self.server.client_limits.pop(client, None)
             self.server.sessions = {
                 t: end for t, end in self.server.sessions.items() if end > now
             }

@@ -13,7 +13,7 @@
     <aside class="rail">
       <div class="brand">
         <img src="./logo.svg" width="36" height="36" alt="" /><b>w-ui</b
-        ><small>v1.2.2</small>
+        ><small id="verTag">v1.3.0</small>
       </div>
       <div class="rail-label">工作台</div>
       <nav>
@@ -28,7 +28,7 @@
           <i data-icon="drive"></i>构建缓存
         </button>
         <button data-page="settings" hidden>
-          <i data-icon="user"></i>用户管理
+          <i data-icon="user"></i>用户与设置
         </button>
       </nav>
       <div class="rail-label docs">官方资源</div>
@@ -88,7 +88,15 @@
           <div class="grid">
             <div class="stack">
               <article>
-                <h2><i data-icon="cpu"></i>系统与设备</h2>
+                <div class="line">
+                  <h2><i data-icon="cpu"></i>系统与设备</h2>
+                  <div class="preset-actions">
+                    <button id="savePreset" class="link" disabled>
+                      <i data-icon="bookmark"></i>保存方案
+                    </button>
+                    <button id="managePresets" class="link">方案模板</button>
+                  </div>
+                </div>
                 <div class="split">
                   <div>
                     <label>固件系统</label>
@@ -141,7 +149,7 @@
               <article>
                 <div class="line">
                   <h2><i data-icon="box"></i>软件包</h2>
-                  <button class="link" id="base" disabled>查看默认包</button>
+                  <button class="link" id="base" disabled>管理默认包</button>
                 </div>
                 <div class="search">
                   <i data-icon="search"></i
@@ -153,19 +161,27 @@
                   />
                 </div>
                 <div id="categories" class="tabs" aria-label="软件包分类"></div>
+                <div id="conflictBar" class="alert conflict-bar" hidden></div>
                 <div id="packageList" class="packages"></div>
                 <div class="line foot">
                   <span id="packageHint" class="dim" role="status"></span
                   ><button class="link" id="more" hidden>加载更多</button>
                 </div>
+                <label class="toggle-row" for="autoI18n">
+                  <input type="checkbox" id="autoI18n" checked />
+                  <span>选择 LuCI 插件时自动勾选对应的简体中文语言包</span>
+                </label>
                 <details>
-                  <summary>手动添加软件包</summary>
-                  <p>可手动填写未收录的官方包名，能否安装以构建结果为准。</p>
+                  <summary>手动添加或排除软件包</summary>
+                  <p>
+                    可手动填写官方包名，使用 <code>-包名</code> 可排除冲突的默认包（如
+                    <code>-dnsmasq dnsmasq-full</code>），核心系统包受保护不可移除。
+                  </p>
                   <form id="manual" class="inline">
                     <input
                       id="packageName"
-                      aria-label="添加包名"
-                      placeholder="空格分隔多个包名"
+                      aria-label="添加或排除包名"
+                      placeholder="空格分隔，支持 -包名 排除默认包"
                       required
                     /><button class="outline">添加</button>
                   </form>
@@ -211,6 +227,33 @@
                 <p id="optionsNote">
                   网络设置将随请求提交给官方构建服务。密码请在本地配置页单独处理。
                 </p>
+                <details id="advancedBox">
+                  <summary>高级启动脚本（uci-defaults）与文件注入</summary>
+                  <p>
+                    自定义脚本会在路由器首次启动时执行，切勿在此写入明文密码。
+                  </p>
+                  <div class="tabs quick-uci" id="quickUci">
+                    <button type="button" data-uci="tz">+ 上海时区</button>
+                    <button type="button" data-uci="noipv6">+ 关闭 LAN IPv6</button>
+                    <button type="button" data-uci="ssh">+ 自定义 SSH 端口</button>
+                    <button type="button" data-uci="zh">+ 默认简体中文</button>
+                  </div>
+                  <label for="customScript">首次启动脚本（可选）</label>
+                  <textarea
+                    id="customScript"
+                    rows="4"
+                    placeholder="# 例如：&#10;uci set system.@system[0].zonename='Asia/Shanghai'&#10;uci commit system"
+                  ></textarea>
+                  <div id="extraFilesBox" hidden>
+                    <div class="line extra-head">
+                      <label>静态文件注入（仅本地构建，最多 16 个文件）</label>
+                      <button type="button" class="link" id="addExtraFile">
+                        <i data-icon="file"></i>添加文件
+                      </button>
+                    </div>
+                    <div id="extraFilesList"></div>
+                  </div>
+                </details>
               </article>
             </div>
             <aside class="stack preview">
@@ -320,69 +363,177 @@
         <section id="settings" hidden>
           <div class="title">
             <div>
-              <h1>用户管理</h1>
-              <p>管理当前 w-ui 面板的登录信息。</p>
+              <h1>用户与设置</h1>
+              <p>管理面板登录账号、构建镜像源、出站代理、构建通知、自动清理与环境诊断。</p>
             </div>
           </div>
-          <div class="grid">
-            <article>
-              <h2><i data-icon="user"></i>登录账号</h2>
-              <form id="accountForm">
-                <label for="loginName">用户名</label>
-                <input
-                  id="loginName"
-                  required
-                  maxlength="48"
-                  autocomplete="username"
-                />
-                <label for="oldPassword">当前密码</label>
-                <input
-                  id="oldPassword"
-                  type="password"
-                  required
-                  autocomplete="current-password"
-                  placeholder="验证当前账号"
-                />
-                <div class="split">
-                  <div>
-                    <label for="newPassword">新密码（可选）</label>
-                    <input
-                      id="newPassword"
-                      type="password"
-                      autocomplete="new-password"
-                      minlength="8"
-                      placeholder="至少 8 位，留空则保持不变"
-                    />
+          <div class="stack">
+            <div class="grid">
+              <article>
+                <h2><i data-icon="user"></i>登录账号</h2>
+                <form id="accountForm">
+                  <label for="loginName">用户名</label>
+                  <input
+                    id="loginName"
+                    required
+                    maxlength="48"
+                    autocomplete="username"
+                  />
+                  <label for="oldPassword">当前密码</label>
+                  <input
+                    id="oldPassword"
+                    type="password"
+                    required
+                    autocomplete="current-password"
+                    placeholder="验证当前账号"
+                  />
+                  <div class="split">
+                    <div>
+                      <label for="newPassword">新密码（可选）</label>
+                      <input
+                        id="newPassword"
+                        type="password"
+                        autocomplete="new-password"
+                        minlength="8"
+                        placeholder="至少 8 位，留空则保持不变"
+                      />
+                    </div>
+                    <div>
+                      <label for="confirmPassword">确认新密码</label>
+                      <input
+                        id="confirmPassword"
+                        type="password"
+                        autocomplete="new-password"
+                        placeholder="再次输入新密码"
+                      />
+                    </div>
                   </div>
-                  <div>
-                    <label for="confirmPassword">确认新密码</label>
-                    <input
-                      id="confirmPassword"
-                      type="password"
-                      autocomplete="new-password"
-                      placeholder="再次输入新密码"
-                    />
+                  <div id="accountIssue" role="alert" hidden class="alert"></div>
+                  <button id="saveAccount" class="primary" type="submit">
+                    <i data-icon="check"></i>保存修改
+                  </button>
+                </form>
+              </article>
+              <article class="advice">
+                <h2><i data-icon="shield"></i>登录与恢复</h2>
+                <p>保存后当前浏览器保持登录，其他设备和浏览器需要重新登录。</p>
+                <p>
+                  忘记密码时，在服务器执行 <code>sudo w-ui reset</code> 可恢复为
+                  admin 和随机密码。
+                </p>
+                <p>
+                  这里的设置仅用于面板登录。路由器密码请在「本地配置」中设置。
+                </p>
+                <p id="previewNote" class="alert" hidden>
+                  预览模式的账号修改仅在本次运行期间有效。
+                </p>
+              </article>
+            </div>
+            <div id="serverSettingsWrap" class="stack" hidden>
+              <article>
+                <h2><i data-icon="globe"></i>镜像源、代理与校验</h2>
+                <p>
+                  配置国内镜像站或出站代理可加速本地 ImageBuilder 与软件包下载。留空则直连官方源。
+                </p>
+                <form id="serverSettingsForm">
+                  <div class="split">
+                    <div>
+                      <label for="mirrorOpenwrt">OpenWrt 镜像源（HTTPS）</label>
+                      <select id="mirrorOpenwrtPreset">
+                        <option value="">官方源（downloads.openwrt.org）</option>
+                        <option value="https://mirrors.tuna.tsinghua.edu.cn/openwrt">清华 TUNA 镜像</option>
+                        <option value="https://mirrors.ustc.edu.cn/openwrt">中科大 USTC 镜像</option>
+                        <option value="https://mirrors.aliyun.com/openwrt">阿里云镜像</option>
+                        <option value="__custom__">自定义 HTTPS 地址…</option>
+                      </select>
+                      <input
+                        id="mirrorOpenwrt"
+                        type="url"
+                        placeholder="https://mirrors.example.com/openwrt"
+                        style="margin-top:8px"
+                      />
+                    </div>
+                    <div>
+                      <label for="mirrorImmortalwrt">ImmortalWrt 镜像源（HTTPS）</label>
+                      <select id="mirrorImmortalwrtPreset">
+                        <option value="">官方源（downloads.immortalwrt.org）</option>
+                        <option value="https://mirrors.tuna.tsinghua.edu.cn/immortalwrt">清华 TUNA 镜像</option>
+                        <option value="https://mirrors.ustc.edu.cn/immortalwrt">中科大 USTC 镜像</option>
+                        <option value="https://mirrors.vsean.net/openwrt">Vsean 镜像</option>
+                        <option value="__custom__">自定义 HTTPS 地址…</option>
+                      </select>
+                      <input
+                        id="mirrorImmortalwrt"
+                        type="url"
+                        placeholder="https://mirrors.example.com/immortalwrt"
+                        style="margin-top:8px"
+                      />
+                    </div>
                   </div>
+                  <label for="proxyUrl">出站代理（可选，支持 http:// / https:// / socks5://）</label>
+                  <input
+                    id="proxyUrl"
+                    autocomplete="off"
+                    placeholder="例如 http://127.0.0.1:7890"
+                  />
+                  <label class="toggle-row" for="catalogProxy">
+                    <input type="checkbox" id="catalogProxy" />
+                    <span>通过 w-ui 服务器代拉官方设备与软件包目录（解决本机浏览器直连困难）</span>
+                  </label>
+                  <label class="toggle-row" for="verifyGpg">
+                    <input type="checkbox" id="verifyGpg" />
+                    <span>启用 sha256sums.asc GPG 签名校验（需在服务器配置官方公钥环）</span>
+                  </label>
+                  <hr class="sep" />
+                  <h2><i data-icon="bell"></i>构建通知与固件自动清理</h2>
+                  <label for="webhookUrl">Webhook 通知地址（自动兼容钉钉 / 飞书 / 企业微信 / Server酱 / Bark / 通用 JSON）</label>
+                  <div class="inline">
+                    <input
+                      id="webhookUrl"
+                      type="url"
+                      autocomplete="off"
+                      placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."
+                    />
+                    <button type="button" id="testWebhook" class="outline">测试推送</button>
+                  </div>
+                  <div class="split">
+                    <div>
+                      <label for="keepJobs">最多保留已完成固件数量（0 为不限）</label>
+                      <input id="keepJobs" type="number" min="0" max="100" value="0" />
+                    </div>
+                    <div>
+                      <label for="keepDays">自动清理超过天数的旧固件（0 为不限）</label>
+                      <input id="keepDays" type="number" min="0" max="3650" value="0" />
+                    </div>
+                  </div>
+                  <div id="settingsIssue" role="alert" hidden class="alert"></div>
+                  <div class="actions settings-bar">
+                    <button id="saveSettings" class="primary" type="submit">
+                      <i data-icon="check"></i>保存构建设置
+                    </button>
+                    <button type="button" id="runCleanup" class="outline">
+                      <i data-icon="trash"></i>立即按策略清理旧固件
+                    </button>
+                  </div>
+                </form>
+              </article>
+            </div>
+            <article id="diagCard">
+              <div class="line">
+                <h2><i data-icon="cpu"></i>宿主机诊断与版本检查</h2>
+                <div class="actions">
+                  <button type="button" id="refreshDiag" class="outline">
+                    <i data-icon="sync"></i>刷新诊断
+                  </button>
+                  <button type="button" id="checkUpdate" class="outline">
+                    检查新版本
+                  </button>
                 </div>
-                <div id="accountIssue" role="alert" hidden class="alert"></div>
-                <button id="saveAccount" class="primary" type="submit">
-                  <i data-icon="check"></i>保存修改
-                </button>
-              </form>
-            </article>
-            <article class="advice">
-              <h2><i data-icon="shield"></i>登录与恢复</h2>
-              <p>保存后当前浏览器保持登录，其他设备和浏览器需要重新登录。</p>
-              <p>
-                忘记密码时，在服务器执行 <code>sudo w-ui reset</code> 可恢复为
-                admin 和随机密码。
-              </p>
-              <p>
-                这里的设置仅用于面板登录。路由器密码请在「本地配置」中设置。
-              </p>
-              <p id="previewNote" class="alert" hidden>
-                预览模式的账号修改仅在本次运行期间有效。
-              </p>
+              </div>
+              <div id="updateStatus" class="alert" hidden></div>
+              <div id="diagSummary" class="dim" style="margin-top:12px">正在读取环境信息…</div>
+              <div id="diagTools" class="tool-grid"></div>
+              <div id="diagDirs" class="stack" style="gap:8px;margin-top:12px"></div>
             </article>
           </div>
         </section>

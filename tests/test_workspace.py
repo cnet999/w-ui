@@ -101,6 +101,12 @@ class Workspace(unittest.TestCase):
             raise PermissionError("output")
         self.assertEqual(len(self.unpack), 1)
 
+    def test_erofs_falls_back_to_next_directory(self):
+        ib.check_execution.side_effect = [OSError(30, "Read-only file system"), None]
+        with self.context() as src:
+            self.assertEqual(src.parent.parent, self.other)
+            self.assertEqual(self.unpack, [src])
+
 
 class Commands(unittest.TestCase):
     def test_make_permission_denied_precedes_profile_warning(self):

@@ -90,6 +90,49 @@ const fs = require("node:fs");
             reason: "",
           },
         });
+      if (path === "/api/settings") {
+        if (req.method() === "GET")
+          return route.fulfill({
+            json: {
+              mirror_openwrt: "",
+              mirror_immortalwrt: "",
+              proxy: "",
+              catalog_proxy: false,
+              verify_gpg: false,
+              webhook_url: "",
+              keep_jobs: 0,
+              keep_days: 0,
+            },
+          });
+        return route.fulfill({ json: req.postDataJSON() });
+      }
+      if (path === "/api/system")
+        return route.fulfill({
+          json: {
+            version: "1.3.0",
+            system: "Linux",
+            machine: "x86_64",
+            cpu_count: 4,
+            mem_total: 8 * 1024 ** 3,
+            mem_available: 4 * 1024 ** 3,
+            tools: { make: true, tar: true, zstd: true, gpg: true },
+            dirs: [{ path: "/var/lib/w-ui-builder/work", exists: true, exec: true, free: 31000000000 }],
+          },
+        });
+      if (path === "/api/cancel") {
+        const d = req.postDataJSON();
+        const target = jobs.find((j) => j.id === d.id);
+        if (target) target.state = "cancelled";
+        return route.fulfill({ json: { id: d.id, state: "cancelled" } });
+      }
+      if (path === "/api/cleanup")
+        return route.fulfill({ json: { removed: 0, freed: 0 } });
+      if (path === "/api/webhook-test")
+        return route.fulfill({ json: { ok: true } });
+      if (path === "/api/update-check")
+        return route.fulfill({
+          json: { current: "1.3.0", latest: "v1.3.0", has_update: false, url: "https://github.com/cnet999/w-ui/releases" },
+        });
       if (path.startsWith("/api/log/")) {
         const current = jobs.find((j) => path.endsWith(j.id));
         return route.fulfill({

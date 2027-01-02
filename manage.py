@@ -15,7 +15,15 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from server import DEFAULT_HOST, DEFAULT_PORT, SITE, address, endpoint, fresh_login
+from server import (
+    DEFAULT_HOST,
+    DEFAULT_PORT,
+    SITE,
+    VERSION,
+    address,
+    endpoint,
+    fresh_login,
+)
 
 ROOT = Path("/opt/w-ui")
 CURRENT = ROOT / "current"
@@ -95,6 +103,14 @@ def dependencies():
             "构建依赖未装齐，面板仍可使用。请检查软件源后执行 sudo w-ui deps。",
             file=sys.stderr,
         )
+
+
+def ensure_ipc_group():
+    if sys.platform != "linux" or os.geteuid() != 0:
+        return
+    groupadd = shutil.which("groupadd")
+    if groupadd:
+        subprocess.run([groupadd, "-r", "-f", "w-ui-ipc"], check=False)
 
 
 def run(*args, check=True):
@@ -283,6 +299,7 @@ def install(source):
             CLI.symlink_to(CURRENT / "manage.py")
         switch(stage)
         switched = True
+        ensure_ipc_group()
         atomic(UNIT, (stage / "w-ui.service").read_bytes(), 0o644)
         atomic(builder_unit(), (stage / builder_unit().name).read_bytes(), 0o644)
         run("daemon-reload")
@@ -324,7 +341,7 @@ def install(source):
         raise
     if old:
         shutil.rmtree(old)
-    print("w-ui 1.2.2 已就绪，当前监听", address(host, port))
+    print(f"w-ui {VERSION} 已就绪，当前监听", address(host, port))
     if not updating:
         show_login(pw)
     print("管理命令：sudo w-ui，选择 6 可修改监听地址和端口")
@@ -378,7 +395,7 @@ def main(args):
         return
     guard(True)
     if not args:
-        print("w-ui 1.2.2  当前监听", address(*read_listener()))
+        print(f"w-ui {VERSION}  当前监听", address(*read_listener()))
         print(
             "1 状态   2 重启   3 升级   4 重置密码   5 卸载   6 修改监听地址和端口   7 安装构建依赖   0 退出"
         )

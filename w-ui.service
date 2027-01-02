@@ -6,6 +6,7 @@ After=network.target w-ui-builder.service
 [Service]
 Type=simple
 DynamicUser=yes
+SupplementaryGroups=w-ui-ipc
 RuntimeDirectory=w-ui-web
 RuntimeDirectoryMode=0755
 StateDirectory=w-ui-account

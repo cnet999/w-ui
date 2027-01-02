@@ -166,6 +166,48 @@ class Login(unittest.TestCase):
         response.read()
         conn.close()
 
+    def test_stateless_form_immune_to_get_flood(self):
+        self.srv.next_try = 0
+        body, pre = self.form({})
+        # Flood with 1200 anonymous GETs; none should evict the legitimate pre-login form.
+        for _ in range(1200):
+            s, _, _ = self.request("/")
+            self.assertEqual(s, 200)
+        status, _, _ = self.request("/login", body, Cookie=pre)
+        self.assertEqual(status, 303)
+
+    def test_per_client_rate_limit_isolation(self):
+        self.srv.next_try = 0
+        bad_body, pre_a = self.form({"X-Forwarded-For": "203.0.113.10"}, "wrong")
+        s1, _, _ = self.request(
+            "/login", bad_body, Cookie=pre_a, **{"X-Forwarded-For": "203.0.113.10"}
+        )
+        self.assertEqual(s1, 401)
+        # Client A is now backed off, while Client B can still log in cleanly.
+        good_body, pre_b = self.form({"X-Forwarded-For": "203.0.113.20"})
+        s2, _, _ = self.request(
+            "/login", good_body, Cookie=pre_b, **{"X-Forwarded-For": "203.0.113.20"}
+        )
+        self.assertEqual(s2, 303)
+
+    def test_catalog_proxy_ssrf_allowlist(self):
+        self.srv.next_try = 0
+        body, pre = self.form({})
+        _, h, _ = self.request("/login", body, Cookie=pre)
+        cookie = h["Set-Cookie"].split(";")[0]
+        self.assertEqual(
+            self.request(
+                "/api/catalog?url=https://127.0.0.1:8877/api/session", Cookie=cookie
+            )[0],
+            403,
+        )
+        self.assertEqual(
+            self.request(
+                "/api/catalog?url=http://downloads.openwrt.org/releases/", Cookie=cookie
+            )[0],
+            400,
+        )
+
 
 class Archive(unittest.TestCase):
     def bootstrap(self, repo="demo/example", missing=None):

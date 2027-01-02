@@ -6,6 +6,7 @@ After=network.target
 Type=simple
 DynamicUser=yes
 User=w-ui-builder
+SupplementaryGroups=w-ui-ipc
 RuntimeDirectory=w-ui-builder
 RuntimeDirectoryMode=0755
 StateDirectory=w-ui-builder

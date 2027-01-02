@@ -1310,3 +1310,179 @@ dialog:has(#logText) {
     padding: 0 10px;
   }
 }
+/* v1.3.0 presets, exclusions, custom scripts, settings & diagnostics */
+textarea {
+  font: 12px/1.6 Consolas, monospace;
+  color: var(--ink);
+  background: var(--white);
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  padding: 10px 12px;
+  width: 100%;
+  resize: vertical;
+  min-width: 0;
+}
+textarea:focus {
+  outline: 3px solid color-mix(in srgb, var(--sea) 21%, transparent);
+  outline-offset: 2px;
+}
+.preset-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-top: 14px;
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--text);
+}
+.toggle-row input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  height: auto;
+  padding: 0;
+  flex: none;
+  accent-color: var(--sea);
+}
+.chip.remove {
+  background: var(--pale);
+  color: var(--warn);
+}
+.conflict-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 10px 0 12px;
+}
+.conflict-bar .outline {
+  height: 32px;
+  font-size: 12px;
+  padding: 0 10px;
+}
+.quick-uci {
+  margin: 10px 0 4px;
+}
+.extra-head {
+  margin-top: 14px;
+}
+.extra-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-top: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--soft);
+  font-size: 12px;
+}
+.extra-file-row code {
+  background: none;
+  padding: 0;
+}
+.purpose {
+  display: inline-block;
+  margin-left: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--sea);
+  background: var(--ice);
+  padding: 1px 6px;
+  border-radius: 5px;
+}
+.state.cancelled {
+  background: var(--soft);
+  color: var(--dim);
+}
+.sep {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 22px 0 18px;
+}
+.settings-bar {
+  margin-top: 20px;
+  flex-wrap: wrap;
+}
+.tool-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 12px;
+}
+.tool-pill {
+  font: 12px/1.4 Consolas, monospace;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--soft);
+}
+.tool-pill.ok {
+  color: var(--good);
+  background: var(--hint);
+  border-color: color-mix(in srgb, var(--good) 20%, transparent);
+}
+.tool-pill.miss {
+  color: var(--warn);
+  background: var(--pale);
+  border-color: transparent;
+}
+.dir-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--soft);
+  font-size: 12px;
+}
+.base-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 6px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+.base-item .outline {
+  height: 28px;
+  font-size: 12px;
+  padding: 0 9px;
+}
+.preset-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.preset-row .actions {
+  gap: 6px;
+}
+.preset-row .outline,
+.preset-row .primary {
+  height: 32px;
+  font-size: 12px;
+  padding: 0 10px;
+}
+#diagCard .line {
+  flex-wrap: wrap;
+}
+#diagCard .outline {
+  height: 34px;
+  font-size: 13px;
+  padding: 0 12px;
+}

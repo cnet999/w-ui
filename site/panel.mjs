@@ -1,4 +1,4 @@
-import { providers } from "./core.mjs";
+import { providers, imagePurpose } from "./core.mjs";
 
 function bytes(n) {
   if (!Number.isFinite(n)) return "—";
@@ -35,6 +35,7 @@ export function initPanel({
     view = "custom",
     local = [],
     caches = [],
+    serverSettings = {},
     issue = "正在连接构建服务…",
     serverTime = 0,
     counter = 0,
@@ -73,10 +74,169 @@ export function initPanel({
   function showUser(data) {
     session = data;
     text("identity", data.username);
+    if (data.version && $("verTag")) text("verTag", "v" + data.version);
     $("previewNote").hidden = !data.preview;
+    $("serverSettingsWrap").hidden = !!data.preview;
     if (view !== "settings" || !$("loginName").value)
       $("loginName").value = session.username;
   }
+  function bindMirrorPreset(selectId, inputId) {
+    const sel = $(selectId),
+      inp = $(inputId);
+    if (!sel || !inp) return;
+    sel.onchange = () => {
+      if (sel.value === "__custom__") {
+        inp.hidden = false;
+        inp.focus();
+      } else {
+        inp.value = sel.value;
+        inp.hidden = true;
+      }
+    };
+  }
+  function applyMirrorValue(selectId, inputId, val) {
+    const sel = $(selectId),
+      inp = $(inputId);
+    if (!sel || !inp) return;
+    const opts = [...sel.options].map((o) => o.value);
+    if (opts.includes(val || "")) {
+      sel.value = val || "";
+      inp.value = val || "";
+      inp.hidden = true;
+    } else {
+      sel.value = "__custom__";
+      inp.value = val || "";
+      inp.hidden = false;
+    }
+  }
+  bindMirrorPreset("mirrorOpenwrtPreset", "mirrorOpenwrt");
+  bindMirrorPreset("mirrorImmortalwrtPreset", "mirrorImmortalwrt");
+
+  async function loadServerSettings() {
+    if (!session || session.preview) return;
+    try {
+      const cfg = await api("settings");
+      if (cfg && !cfg.preview) {
+        serverSettings = cfg;
+        applyMirrorValue("mirrorOpenwrtPreset", "mirrorOpenwrt", cfg.mirror_openwrt || "");
+        applyMirrorValue(
+          "mirrorImmortalwrtPreset",
+          "mirrorImmortalwrt",
+          cfg.mirror_immortalwrt || "",
+        );
+        $("proxyUrl").value = cfg.proxy || "";
+        $("catalogProxy").checked = !!cfg.catalog_proxy;
+        $("verifyGpg").checked = !!cfg.verify_gpg;
+        $("webhookUrl").value = cfg.webhook_url || "";
+        $("keepJobs").value = String(cfg.keep_jobs || 0);
+        $("keepDays").value = String(cfg.keep_days || 0);
+      }
+    } catch {}
+  }
+  async function loadDiagnostics() {
+    if (!session) return;
+    try {
+      const info = await api("system");
+      const mem = info.mem_total
+        ? ` · 内存 ${bytes(info.mem_available)} / ${bytes(info.mem_total)} 可用`
+        : "";
+      text(
+        "diagSummary",
+        `w-ui v${info.version || "1.3.0"} · ${info.system || ""} ${info.machine || ""} · ${info.cpu_count || 1} 核${mem}`,
+      );
+      const tools = Object.entries(info.tools || {});
+      $("diagTools").innerHTML = tools
+        .map(
+          ([k, ok]) =>
+            `<span class="tool-pill ${ok ? "ok" : "miss"}">${ok ? "✓" : "✗"} ${esc(k)}</span>`,
+        )
+        .join("");
+      $("diagDirs").innerHTML = (info.dirs || [])
+        .map(
+          (d) => `<div class="dir-row"><code>${esc(d.path)}</code>
+          <span>${!d.exists ? "不存在" : d.exec === false ? "noexec（不可执行）" : d.exec === true ? "可执行" : "已就绪"} · 可用 ${bytes(d.free)}</span></div>`,
+        )
+        .join("");
+    } catch (err) {
+      text("diagSummary", "读取诊断信息失败：" + err.message);
+    }
+  }
+  $("serverSettingsForm").onsubmit = async (e) => {
+    e.preventDefault();
+    error("settingsIssue", "");
+    $("saveSettings").disabled = true;
+    try {
+      const payload = {
+        mirror_openwrt: $("mirrorOpenwrt").value.trim(),
+        mirror_immortalwrt: $("mirrorImmortalwrt").value.trim(),
+        proxy: $("proxyUrl").value.trim(),
+        catalog_proxy: $("catalogProxy").checked,
+        verify_gpg: $("verifyGpg").checked,
+        webhook_url: $("webhookUrl").value.trim(),
+        keep_jobs: Number($("keepJobs").value || 0),
+        keep_days: Number($("keepDays").value || 0),
+      };
+      serverSettings = await api("settings", payload);
+      toast("构建设置已保存");
+    } catch (err) {
+      error("settingsIssue", err.message);
+    } finally {
+      $("saveSettings").disabled = false;
+    }
+  };
+  $("testWebhook").onclick = async () => {
+    error("settingsIssue", "");
+    $("testWebhook").disabled = true;
+    try {
+      await api("webhook-test", {
+        webhook_url: $("webhookUrl").value.trim(),
+        proxy: $("proxyUrl").value.trim(),
+      });
+      toast("测试通知已发送");
+    } catch (err) {
+      error("settingsIssue", err.message);
+    } finally {
+      $("testWebhook").disabled = false;
+    }
+  };
+  $("runCleanup").onclick = async () => {
+    if (!confirm("按当前保留数量和天数策略清理旧的已完成固件？缓存与进行中任务不受影响。"))
+      return;
+    $("runCleanup").disabled = true;
+    try {
+      const res = await api("cleanup", {});
+      await refresh(true);
+      toast(
+        res.removed
+          ? `已清理 ${res.removed} 条旧固件记录，释放 ${bytes(res.freed)}`
+          : "没有符合清理条件的旧固件",
+      );
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      $("runCleanup").disabled = false;
+    }
+  };
+  $("refreshDiag").onclick = () => loadDiagnostics();
+  $("checkUpdate").onclick = async () => {
+    $("checkUpdate").disabled = true;
+    const box = $("updateStatus");
+    box.hidden = false;
+    box.textContent = "正在检查 GitHub 最新版本…";
+    try {
+      const res = await api("update-check");
+      if (res.has_update) {
+        box.innerHTML = `发现新版本 <b>${esc(res.latest)}</b>（当前 v${esc(res.current)}）· <a class="link" target="_blank" rel="noopener noreferrer" href="${esc(res.url)}">查看发布页</a><br/>升级命令：<code>${esc(res.upgrade_cmd)}</code>`;
+      } else {
+        box.textContent = `当前 v${res.current} 已是最新版本（GitHub 最新：${res.latest}）。`;
+      }
+    } catch (err) {
+      box.textContent = err.message;
+    } finally {
+      $("checkUpdate").disabled = false;
+    }
+  };
+
   async function identify() {
     const current = session;
     try {
@@ -86,7 +246,10 @@ export function initPanel({
       if (session.preview) {
         issue = "本地构建需要 Linux 服务器。当前为临时预览模式。";
         syncMode();
-      } else if (!current) refresh();
+      } else if (!current) {
+        refresh();
+        loadServerSettings();
+      }
     } catch (err) {
       if (!current) {
         issue = err.message;
@@ -321,7 +484,8 @@ export function initPanel({
     $("localJobs").innerHTML = local
       .map((j) => {
         const pre = j.kind === "preload",
-          ok = j.state === "done";
+          ok = j.state === "done",
+          cancelled = j.state === "cancelled";
         const title = pre ? "提前下载" : "本地构建";
         const state = active(j)
           ? j.stage
@@ -329,7 +493,9 @@ export function initPanel({
             ? pre
               ? "工具已校验"
               : "已完成"
-            : "失败";
+            : cancelled
+              ? "已取消"
+              : "失败";
         const date = new Date(j.time).toLocaleString("zh-CN", {
           hour12: false,
         });
@@ -341,8 +507,9 @@ export function initPanel({
       ${j.error ? `<div class="alert">${esc(j.error)}</div>` : ""}
       <div class="actions">
       ${j.images.length ? '<button class="primary" data-local-do="get">下载固件</button>' : ""}
-      ${j.state === "failed" ? '<button class="outline" data-local-do="retry">重试</button>' : ""}
-      ${j.state === "failed" && !pre ? '<button class="outline" data-local-do="switch">切换到官方构建</button>' : ""}
+      ${active(j) ? '<button class="outline" data-local-do="cancel">' + icon("stop") + "取消任务</button>" : ""}
+      ${j.state === "failed" || cancelled ? '<button class="outline" data-local-do="retry">重试</button>' : ""}
+      ${(j.state === "failed" || cancelled) && !pre ? '<button class="outline" data-local-do="switch">切换到官方构建</button>' : ""}
       <button class="outline" data-local-do="log">${icon("terminal")}任务日志</button>
       <button class="outline" data-local-do="params">任务详情</button>
       ${!active(j) ? '<button class="plain" data-local-do="delete">' + icon("trash") + (j.images.length ? "删除固件" : "移除记录") + "</button>" : ""}
@@ -364,10 +531,18 @@ export function initPanel({
           "下载本地固件",
           job.images.map((img, i) => ({
             ...img,
+            purpose: img.purpose || imagePurpose(img.name, img.type),
             url: "./api/download/" + job.id + "/" + i,
           })),
           true,
         );
+      if (action === "cancel") {
+        if (confirm("取消当前本地任务？已下载的分段将保留以便后续重试。")) {
+          await api("cancel", { id: job.id });
+          toast("已发送取消请求");
+          await refresh();
+        }
+      }
       if (action === "log") openLog(job);
       if (action === "params")
         modal(
@@ -480,12 +655,16 @@ export function initPanel({
     changeMode,
     confirmLocal,
     isLocal: () => mode === "local",
+    useCatalogProxy: () => !!serverSettings.catalog_proxy,
+    canCatalogProxy: () => !!session && !session.preview,
     count: () => local.length,
     visit(id) {
       view = id;
       if (id !== "settings") resetForm();
       if (id === "settings") {
         identify();
+        loadServerSettings();
+        loadDiagnostics();
         return;
       }
       if (id === "cache" || id === "history" || id === "custom") refresh();

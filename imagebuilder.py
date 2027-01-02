@@ -35,10 +35,112 @@ ALLOWED = {
     "ip": r"[0-9.]{0,15}",
 }
 FILENAME = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.,+-]{0,239}")
+PROTECTED_PACKAGES = frozenset(
+    {
+        "busybox",
+        "base-files",
+        "libc",
+        "libgcc1",
+        "kernel",
+        "procd",
+        "ubox",
+        "ubus",
+        "uci",
+        "netifd",
+        "opkg",
+        "apk-mbedtls",
+        "apk-openssl",
+        "fstools",
+        "mtd",
+        "dropbear",
+    }
+)
+EXTRA_FILE_PATH = re.compile(
+    r"/(?:etc|root|usr/share|www)(?:/[A-Za-z0-9._-]+)+"
+)
+REQUIRED_TOOLS = (
+    "make",
+    "tar",
+    "zstd",
+    "xz",
+    "gawk",
+    "bash",
+    "perl",
+    "rsync",
+    "unzip",
+    "file",
+    "patch",
+    "which",
+    "bzip2",
+    "wget",
+)
+_RUNTIME = threading.local()
+
+
+class CancelledError(ValueError):
+    """Raised when the user cancels a queued or running build job."""
+
+
+@contextmanager
+def runtime_context(*, proxy="", mirror="", verify_gpg=False, cancel=None):
+    prev = getattr(_RUNTIME, "ctx", None)
+    _RUNTIME.ctx = {
+        "proxy": proxy or "",
+        "mirror": (mirror or "").rstrip("/"),
+        "verify_gpg": bool(verify_gpg),
+        "cancel": cancel,
+    }
+    try:
+        yield
+    finally:
+        if prev is None:
+            if hasattr(_RUNTIME, "ctx"):
+                delattr(_RUNTIME, "ctx")
+        else:
+            _RUNTIME.ctx = prev
+
+
+def _ctx():
+    return getattr(_RUNTIME, "ctx", None) or {}
+
+
+def _check_cancel():
+    cancel = _ctx().get("cancel")
+    if cancel is not None and cancel.is_set():
+        raise CancelledError("任务已被用户取消")
+
+
+def _make_opener():
+    proxy = _ctx().get("proxy", "")
+    if proxy:
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy}), HTTPSOnly
+        )
+    return urllib.request.build_opener(HTTPSOnly)
+
+
+def validate_url(url, *, allow_http=False, allow_socks=False):
+    if not isinstance(url, str):
+        raise TypeError("地址格式无效")
+    url = url.strip()
+    if not url:
+        return ""
+    if len(url) > 512 or any(c in url for c in "\r\n\x00 \t"):
+        raise ValueError("地址包含非法字符或过长")
+    parsed = urllib.parse.urlsplit(url)
+    schemes = {"https"}
+    if allow_http:
+        schemes.add("http")
+    if allow_socks:
+        schemes.update({"socks5", "socks5h"})
+    if parsed.scheme.lower() not in schemes or not parsed.hostname:
+        raise ValueError("仅支持有效的 HTTPS 地址" if not allow_http else "代理或地址协议不受支持")
+    return url.rstrip("/")
 
 
 def validate(data):
-    if not isinstance(data, dict) or set(data) - set(ALLOWED) - {"size", "packages"}:
+    allowed_keys = set(ALLOWED) | {"size", "packages", "custom_script", "extra_files"}
+    if not isinstance(data, dict) or set(data) - allowed_keys:
         raise ValueError("构建参数无效")
     req = {}
     for key, pattern in ALLOWED.items():
@@ -65,12 +167,53 @@ def validate(data):
         or len(pkgs) > 512
         or any(
             not isinstance(p, str)
-            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.,+-]{0,127}", p)
+            or not re.fullmatch(r"-?[A-Za-z0-9_][A-Za-z0-9_.,+-]{0,127}", p)
             for p in pkgs
         )
     ):
         raise ValueError("软件包名称无效或数量超过 512 个")
-    return dict(req, size=size, packages=sorted(set(pkgs)))
+    for p in pkgs:
+        if p.startswith("-") and p[1:] in PROTECTED_PACKAGES:
+            raise ValueError("不能移除核心系统包：" + p[1:])
+    result = dict(req, size=size, packages=sorted(set(pkgs)))
+    script = data.get("custom_script", "")
+    if script:
+        if (
+            not isinstance(script, str)
+            or "\x00" in script
+            or len(script.encode("utf8")) > 16 * 1024
+        ):
+            raise ValueError("自定义启动脚本须为 16 KiB 以内的纯文本")
+        result["custom_script"] = script.replace("\r\n", "\n")
+    extra_files = data.get("extra_files", [])
+    if extra_files:
+        if not isinstance(extra_files, list) or len(extra_files) > 16:
+            raise ValueError("注入文件最多支持 16 个")
+        cleaned = []
+        seen_paths = set()
+        total_bytes = 0
+        for entry in extra_files:
+            if not isinstance(entry, dict):
+                raise TypeError("注入文件格式无效")
+            fpath = entry.get("path", "")
+            content = entry.get("content", "")
+            if (
+                not isinstance(fpath, str)
+                or not isinstance(content, str)
+                or not EXTRA_FILE_PATH.fullmatch(fpath)
+                or ".." in fpath.split("/")
+                or fpath in seen_paths
+                or "\x00" in content
+            ):
+                raise ValueError("注入文件路径无效或重复：" + str(fpath))
+            raw_len = len(content.encode("utf8"))
+            total_bytes += raw_len
+            if raw_len > 64 * 1024 or total_bytes > 256 * 1024:
+                raise ValueError("注入文件大小超出限制（单文件 64 KiB，总计 256 KiB）")
+            seen_paths.add(fpath)
+            cleaned.append({"path": fpath, "content": content.replace("\r\n", "\n")})
+        result["extra_files"] = cleaned
+    return result
 
 
 def cache_key(req):
@@ -109,29 +252,54 @@ def space(path, needed=0):
 def environment():
     if platform.system() != "Linux" or platform.machine() not in ("x86_64", "amd64"):
         return "官方 ImageBuilder 需要 x86_64 Linux 服务器"
-    missing = [
-        x
-        for x in (
-            "make",
-            "tar",
-            "zstd",
-            "xz",
-            "gawk",
-            "bash",
-            "perl",
-            "rsync",
-            "unzip",
-            "file",
-            "patch",
-            "which",
-            "bzip2",
-            "wget",
-        )
-        if not shutil.which(x)
-    ]
+    missing = [x for x in REQUIRED_TOOLS if not shutil.which(x)]
     if missing:
         return "缺少 " + ", ".join(missing) + "，请在服务器运行 sudo w-ui deps"
     return ""
+
+
+def diagnostics(work=None):
+    tools = {x: bool(shutil.which(x)) for x in (*REQUIRED_TOOLS, "gpg")}
+    mem_total = 0
+    mem_avail = 0
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text(encoding="ascii", errors="ignore").splitlines():
+                if line.startswith("MemTotal:"):
+                    mem_total = int(line.split()[1]) * 1024
+                elif line.startswith("MemAvailable:"):
+                    mem_avail = int(line.split()[1]) * 1024
+        except (OSError, ValueError):
+            pass
+    dirs = []
+    candidates = [work, *PRIVATE_TEMP_DIRS] if work else list(PRIVATE_TEMP_DIRS)
+    for d in candidates:
+        p = Path(d)
+        info = {"path": str(p), "exists": p.is_dir(), "exec": None, "free": 0}
+        if info["exists"]:
+            try:
+                info["free"] = shutil.disk_usage(p).free
+            except OSError:
+                pass
+            if hasattr(os, "statvfs"):
+                try:
+                    info["exec"] = not bool(
+                        os.statvfs(p).f_flag & getattr(os, "ST_NOEXEC", 0)
+                    )
+                except OSError:
+                    pass
+        dirs.append(info)
+    return {
+        "system": platform.system(),
+        "machine": platform.machine(),
+        "cpu_count": os.cpu_count() or 1,
+        "mem_total": mem_total,
+        "mem_available": mem_avail,
+        "tools": tools,
+        "dirs": dirs,
+        "reason": environment(),
+    }
 
 
 class HTTPSOnly(urllib.request.HTTPRedirectHandler):
@@ -224,6 +392,7 @@ def receive(response, limit, output, progress, deadline, report, block):
     tick = last_log = time.monotonic()
     with output.open("ab" if offset else "wb") if output else io.BytesIO() as out:
         while True:
+            _check_cancel()
             if time.monotonic() >= deadline:
                 raise TransferError("下载总时长超限")
             try:
@@ -314,6 +483,7 @@ def parallel_download(url, output, total, report):
     )
 
     def task(start):
+        _check_cancel()
         if stop.is_set():
             return
         end = min(start + BLOCK, total)
@@ -322,6 +492,7 @@ def parallel_download(url, output, total, report):
 
         def notify(message, progress=None):
             nonlocal tick, previous, rate
+            _check_cancel()
             if stop.is_set():
                 raise concurrent.futures.CancelledError()
             with lock:
@@ -366,11 +537,22 @@ def parallel_download(url, output, total, report):
         )
 
     if pending:
+        cancel = _ctx().get("cancel")
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(task, start) for start in pending]
             try:
-                for future in concurrent.futures.as_completed(futures):
-                    future.result()
+                remaining = set(futures)
+                while remaining:
+                    if cancel is not None and cancel.is_set():
+                        stop.set()
+                        raise CancelledError("任务已被用户取消")
+                    done, remaining = concurrent.futures.wait(
+                        remaining,
+                        timeout=0.5,
+                        return_when=concurrent.futures.FIRST_COMPLETED,
+                    )
+                    for future in done:
+                        future.result()
             finally:
                 stop.set()
                 for future in futures:
@@ -416,8 +598,9 @@ def fetch(url, limit, output=None, report=quiet):
         },
     )
     probe = urllib.request.Request(url, headers={"Range": "bytes=0-0"})
+    _check_cancel()
     try:
-        with urllib.request.build_opener(HTTPSOnly).open(probe, timeout=25) as response:
+        with _make_opener().open(probe, timeout=25) as response:
             span = re.fullmatch(
                 r"bytes 0-0/(\d+)", response.headers.get("Content-Range", "")
             )
@@ -446,13 +629,15 @@ def fetch(url, limit, output=None, report=quiet):
 def fetch_one(
     url, limit, output, report, block=None, began=None, resuming=False, stop=None
 ):
-    opener = urllib.request.build_opener(HTTPSOnly)
+    opener = _make_opener()
+    cancel = _ctx().get("cancel")
     name = url.rsplit("/", 1)[-1]
     host = urllib.parse.urlsplit(url).hostname
     started = time.monotonic()
     deadline = (began or started) + (1800 if output else 180)
     attempt = 1
     while True:
+        _check_cancel()
         offset = output.stat().st_size if output and output.is_file() else 0
         if offset >= limit:
             output.unlink()
@@ -539,14 +724,72 @@ def fetch_one(
                 f"{message}，{delay} 秒后重试",
                 dict(progress, received=received, phase="retry"),
             )
-            if stop is not None:
-                if stop.wait(delay):
-                    raise concurrent.futures.CancelledError() from exc
+            if stop is not None or cancel is not None:
+                end_wait = time.monotonic() + delay
+                while time.monotonic() < end_wait:
+                    _check_cancel()
+                    if stop is not None and stop.wait(
+                        min(0.25, max(0.01, end_wait - time.monotonic()))
+                    ):
+                        raise concurrent.futures.CancelledError() from exc
+                    if stop is None and cancel.wait(
+                        min(0.25, max(0.01, end_wait - time.monotonic()))
+                    ):
+                        raise CancelledError("任务已被用户取消") from exc
             else:
                 time.sleep(delay)
             attempt += 1
+        except CancelledError:
+            raise
         except ValueError as exc:
             raise ValueError(f"{host} · {name} · {exc}") from exc
+
+
+def _verify_gpg(root, sums_raw, osname, report):
+    if not _ctx().get("verify_gpg"):
+        return
+    gpg = shutil.which("gpgv") or shutil.which("gpg")
+    if not gpg:
+        report("已开启 GPG 校验但服务器未安装 gpg/gpgv，已回退为 HTTPS + SHA-256 校验")
+        return
+    keyring = next(
+        (
+            p
+            for p in (
+                Path(f"/etc/w-ui/keyrings/{osname}.gpg"),
+                Path(f"/usr/share/keyrings/{osname}.gpg"),
+            )
+            if p.is_file()
+        ),
+        None,
+    )
+    if not keyring:
+        report(
+            f"未找到官方公钥环 /etc/w-ui/keyrings/{osname}.gpg，已使用 HTTPS + SHA-256 校验"
+        )
+        return
+    asc = fetch(root + "sha256sums.asc", 256 * 1024, report=report)
+    with tempfile.TemporaryDirectory(prefix="wui-gpg-") as tmpdir:
+        base = Path(tmpdir)
+        (base / "sha256sums").write_bytes(sums_raw)
+        (base / "sha256sums.asc").write_bytes(asc)
+        if Path(gpg).name == "gpgv":
+            cmd = [gpg, "--keyring", str(keyring), str(base / "sha256sums.asc"), str(base / "sha256sums")]
+        else:
+            cmd = [
+                gpg,
+                "--batch",
+                "--no-default-keyring",
+                "--keyring",
+                str(keyring),
+                "--verify",
+                str(base / "sha256sums.asc"),
+                str(base / "sha256sums"),
+            ]
+        proc = subprocess.run(cmd, capture_output=True, timeout=20, check=False)
+        if proc.returncode != 0:
+            raise ValueError("sha256sums.asc GPG 签名校验失败，已阻止解包")
+        report("sha256sums.asc GPG 签名校验通过")
 
 
 def prepare(req, folder, stage, report=quiet):
@@ -555,7 +798,8 @@ def prepare(req, folder, stage, report=quiet):
     osname = req["os"]
     target = req["target"]
     branch = "snapshots" if version == "SNAPSHOT" else "releases/" + version
-    root = f"https://downloads.{osname}.org/{branch}/targets/{target}/"
+    base_url = _ctx().get("mirror") or f"https://downloads.{osname}.org"
+    root = f"{base_url}/{branch}/targets/{target}/"
     meta = folder / "source.json"
     stage("检查官方构建工具与机型")
     # Snapshots are mutable. Never reuse their archive without checking the new digest.
@@ -563,11 +807,9 @@ def prepare(req, folder, stage, report=quiet):
     if not source:
         sums = {}
         stage("下载 SHA-256 校验清单")
-        for line in (
-            fetch(root + "sha256sums", 8 * MIB, report=report)
-            .decode("utf8")
-            .splitlines()
-        ):
+        sums_raw = fetch(root + "sha256sums", 8 * MIB, report=report)
+        _verify_gpg(root, sums_raw, osname, report)
+        for line in sums_raw.decode("utf8").splitlines():
             match = re.fullmatch(r"([0-9a-fA-F]{64})\s+\*?(?:\./)?([^\s/]+)", line)
             if match:
                 sums[match[2]] = match[1].lower()
@@ -580,8 +822,10 @@ def prepare(req, folder, stage, report=quiet):
                 f,
             )
         ]
-        if len(filenames) != 1:
+        if not filenames:
             raise ValueError("这个版本和平台没有可核验的 x86_64 Linux ImageBuilder")
+        rank = lambda fn: 0 if fn.endswith(".zst") else 1 if fn.endswith(".xz") else 2
+        filenames.sort(key=lambda fn: (rank(fn), fn))
         filename = filenames[0]
         stage("下载设备索引")
         raw = fetch(root + "profiles.json", 24 * MIB, report=report)
@@ -674,6 +918,13 @@ def execute(args, cwd, limit, log, report=quiet):
         "LC_ALL": "C",
         "TZ": "UTC",
     }
+    proxy = _ctx().get("proxy", "")
+    if proxy and args[0] == "make":
+        env["http_proxy"] = proxy
+        env["https_proxy"] = proxy
+        env["HTTP_PROXY"] = proxy
+        env["HTTPS_PROXY"] = proxy
+        env["no_proxy"] = "localhost,127.0.0.1,::1"
     if args[0] == "make":
         env["TMPDIR"] = str(cwd / "tmp")
     with log.open("wb") as out, log.open("rb") as stream:
@@ -688,6 +939,7 @@ def execute(args, cwd, limit, log, report=quiet):
             if data:
                 report(data.decode("utf8", "replace").rstrip())
 
+        _check_cancel()
         proc = subprocess.Popen(
             args,
             cwd=cwd,
@@ -701,6 +953,7 @@ def execute(args, cwd, limit, log, report=quiet):
         try:
             while proc.poll() is None:
                 drain()
+                _check_cancel()
                 space(cwd)
                 if time.monotonic() > deadline:
                     raise ValueError("构建超时，请检查网络或减少软件包")
@@ -827,7 +1080,7 @@ def tool_directory(work, archive, req, log, stage, report):
                 )
                 stage("检查 ImageBuilder 机型清单")
                 prepare_profiles(src, req["profile"], log, report)
-            except PermissionError as exc:
+            except OSError as exc:
                 report(f"构建目录 {parent} 无法使用 · {exc}")
                 continue
             yield src
@@ -837,16 +1090,40 @@ def tool_directory(work, archive, req, log, stage, report):
     )
 
 
-def command(req, src, out):
+def _apply_mirror(src, osname, report):
+    mirror = _ctx().get("mirror", "")
+    if not mirror:
+        return
+    official = f"https://downloads.{osname}.org"
+    if mirror == official:
+        return
+    changed = []
+    for name in ("repositories.conf", "repositories"):
+        repo_file = src / name
+        if repo_file.is_file() and not repo_file.is_symlink():
+            raw = repo_file.read_text(encoding="utf8")
+            updated = raw.replace(official, mirror)
+            if updated != raw:
+                repo_file.write_text(updated, encoding="utf8")
+                changed.append(name)
+    if changed:
+        report(f"已将 {', '.join(changed)} 指向镜像源 · {mirror}")
+
+
+def command(req, src, out, report=quiet):
     cmd = ["make", "image", "PROFILE=" + req["profile"], "BIN_DIR=" + str(out)]
     if req["packages"]:
         cmd.append("PACKAGES=" + " ".join(req["packages"]))
     if req["size"]:
         cmd.append("ROOTFS_PARTSIZE=" + str(req["size"]))
     if req["filesystem"]:
-        if "ROOTFS_FILESYSTEM" not in (src / "Makefile").read_text(encoding="utf8"):
-            raise ValueError("该版本不支持指定文件系统，请选择设备默认")
-        cmd.append("ROOTFS_FILESYSTEM=" + req["filesystem"])
+        makefile_text = (src / "Makefile").read_text(encoding="utf8")
+        if "ROOTFS_FILESYSTEM" in makefile_text:
+            cmd.append("ROOTFS_FILESYSTEM=" + req["filesystem"])
+        else:
+            report(
+                f"当前 ImageBuilder 不支持 ROOTFS_FILESYSTEM 参数，将在构建后优先筛选 {req['filesystem']} 镜像"
+            )
     lines = []
     if req["host"]:
         lines.extend(
@@ -859,17 +1136,63 @@ def command(req, src, out):
         lines.extend(
             ["uci set network.lan.ipaddr='" + req["ip"] + "'", "uci commit network"]
         )
-    if lines:
+    custom_script = req.get("custom_script", "")
+    extra_files = req.get("extra_files", [])
+    if lines or custom_script or extra_files:
         files = src / "wui-files"
-        scripts = files / "etc/uci-defaults"
-        scripts.mkdir(parents=True)
-        script = scripts / "99-w-ui"
-        script.write_text(
-            "#!/bin/sh\n" + "\n".join(lines) + "\nexit 0\n", encoding="ascii"
-        )
-        script.chmod(0o755)
+        files.mkdir(exist_ok=True)
+        if lines:
+            scripts = files / "etc/uci-defaults"
+            scripts.mkdir(parents=True, exist_ok=True)
+            script = scripts / "99-w-ui"
+            script.write_text(
+                "#!/bin/sh\n" + "\n".join(lines) + "\nexit 0\n", encoding="ascii"
+            )
+            script.chmod(0o755)
+        if custom_script:
+            scripts = files / "etc/uci-defaults"
+            scripts.mkdir(parents=True, exist_ok=True)
+            body = custom_script.strip("\n")
+            if not body.startswith("#!"):
+                body = "#!/bin/sh\n" + body
+            if not re.search(r"(?m)^\s*exit\s+\d+\s*$", body):
+                body += "\nexit 0"
+            custom_path = scripts / "99-w-ui-custom"
+            custom_path.write_text(body + "\n", encoding="utf8")
+            custom_path.chmod(0o755)
+        for entry in extra_files:
+            rel = entry["path"].lstrip("/")
+            dst = (files / rel).resolve()
+            root_resolved = files.resolve()
+            if not dst.is_relative_to(root_resolved):
+                raise ValueError("注入文件路径越界")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(entry["content"], encoding="utf8")
+            mode = (
+                0o755
+                if rel.startswith(("etc/init.d/", "etc/uci-defaults/"))
+                else 0o644
+            )
+            dst.chmod(mode)
         cmd.append("FILES=" + str(files))
     return cmd
+
+
+def image_purpose(name, img_type=""):
+    text = f"{img_type} {name}".lower()
+    if "combined-efi" in text:
+        return "x86 UEFI 完整盘镜像"
+    if "combined" in text:
+        return "x86 BIOS 完整盘镜像"
+    if "sysupgrade" in text:
+        return "升级刷机（保留/覆盖现有系统）"
+    if "factory" in text:
+        return "首次刷机（原厂固件转刷）"
+    if "initramfs" in text:
+        return "内存临时启动（排障/过渡）"
+    if "rootfs" in text:
+        return "仅根文件系统（容器/特殊引导）"
+    return ""
 
 
 def collect(req, out, official):
@@ -895,55 +1218,85 @@ def collect(req, out, official):
         digest = sha256(path)
         if item.get("sha256") and digest != item["sha256"]:
             raise ValueError("本地镜像校验失败：" + name)
+        img_type = item.get("type", "固件")
         result.append(
             {
                 "name": name,
                 "sha256": digest,
                 "size": path.stat().st_size,
-                "type": item.get("type", "固件"),
+                "type": img_type,
                 "filesystem": item.get("filesystem", ""),
+                "purpose": image_purpose(name, img_type),
             }
         )
     if not result:
         raise ValueError("没有生成匹配的镜像，可能超出设备闪存限制。请减少插件后重试。")
+    wanted_fs = req.get("filesystem", "")
+    if wanted_fs:
+        matched = [
+            img
+            for img in result
+            if img["filesystem"] == wanted_fs or f"-{wanted_fs}-" in img["name"]
+        ]
+        if matched:
+            result = matched
     return result
 
 
-def build(req, folder, work, destination, stage, preload=False, report=quiet):
+def build(
+    req,
+    folder,
+    work,
+    destination,
+    stage,
+    preload=False,
+    report=quiet,
+    settings=None,
+    cancel=None,
+):
     req = validate(req)
     reason = environment()
     if reason:
         raise ValueError(reason)
-    space(work, 128 * MIB if preload else (1024 + req["size"]) * MIB)
-    archive, official = prepare(req, folder, stage, report)
-    if preload:
-        return []
-    with ExitStack() as cleanup:
-        tmp = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=work)))
-        out = tmp / "output"
-        log = tmp / "build.log"
-        src = cleanup.enter_context(
-            tool_directory(work, archive, req, log, stage, report)
-        )
-        out.mkdir()
-        # Keep dl outside the workspace. Never run 'make clean' against a shared dl.
-        cache = folder / "dl"
-        cache.mkdir(exist_ok=True)
-        dl = src / "dl"
-        if dl.is_symlink():
-            dl.unlink()
-        elif dl.exists():
-            shutil.copytree(dl, cache, dirs_exist_ok=True)
-            shutil.rmtree(dl)
-        dl.symlink_to(cache, target_is_directory=True)
-        stage("安装软件包并生成镜像")
-        execute(command(req, src, out), src, 2400, log, report)
-        stage("核对设备并计算 SHA-256")
-        images = collect(req, out, official)
-        finished = tmp / "finished"
-        finished.mkdir()
-        for image in images:
-            (out / image["name"]).replace(finished / image["name"])
-        save(finished / "images.json", images)
-        finished.rename(destination)
-        return images
+    cfg = settings or {}
+    mirror = cfg.get("mirror_" + req["os"], "")
+    with runtime_context(
+        proxy=cfg.get("proxy", ""),
+        mirror=mirror,
+        verify_gpg=cfg.get("verify_gpg", False),
+        cancel=cancel,
+    ):
+        space(work, 128 * MIB if preload else 256 * MIB)
+        archive, official = prepare(req, folder, stage, report)
+        if preload:
+            return []
+        with ExitStack() as cleanup:
+            tmp = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=work)))
+            out = tmp / "output"
+            log = tmp / "build.log"
+            src = cleanup.enter_context(
+                tool_directory(work, archive, req, log, stage, report)
+            )
+            out.mkdir()
+            _apply_mirror(src, req["os"], report)
+            # Keep dl outside the workspace. Never run 'make clean' against a shared dl.
+            cache = folder / "dl"
+            cache.mkdir(exist_ok=True)
+            dl = src / "dl"
+            if dl.is_symlink():
+                dl.unlink()
+            elif dl.exists():
+                shutil.copytree(dl, cache, dirs_exist_ok=True)
+                shutil.rmtree(dl)
+            dl.symlink_to(cache, target_is_directory=True)
+            stage("安装软件包并生成镜像")
+            execute(command(req, src, out, report), src, 2400, log, report)
+            stage("核对设备并计算 SHA-256")
+            images = collect(req, out, official)
+            finished = tmp / "finished"
+            finished.mkdir()
+            for image in images:
+                (out / image["name"]).replace(finished / image["name"])
+            save(finished / "images.json", images)
+            finished.rename(destination)
+            return images
